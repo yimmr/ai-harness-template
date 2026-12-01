@@ -2,6 +2,8 @@ version: v2
 clean: true
 managed:
   enabled: true
+inputs:
+  - directory: protocols
 plugins:
   - remote: buf.build/protocolbuffers/go
     out: services/gateway/gen

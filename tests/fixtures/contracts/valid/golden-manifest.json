@@ -1,0 +1,11 @@
+{
+  "version": 1,
+  "files": {
+    "buf.gen.yaml": "049e926f213aa2b384eba49961aa6bfa7d442f8bbbfb276d69241a9e0c2452b4",
+    "buf.yaml": "4119b95afa784dde598a2893fbedccb51ff672f531f2da7f863f28d0b245b063",
+    "gen/go/harness/v1/echo.pb.go": "b390cf3a91ce5afcf9d6b47b8bfff959139553f22192dc03084e197d29e8cdc6",
+    "gen/py/harness/v1/echo_pb2.py": "862ac68a6523eea81e5583521a1184f0d4a816249593c6d3a1b2d0d1c438a3b0",
+    "gen/ts/harness/v1/echo_pb.ts": "67fc0ebf1018feb931b66275e6137a8b43789930d5516fc393c4a7be1e9c5e42",
+    "harness/v1/echo.proto": "f9544a52df4e8808bb9f8ad952d3934b48cc1fd74faa44c0b866af1ceabe1b92"
+  }
+}
