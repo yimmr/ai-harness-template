@@ -67,8 +67,16 @@
       "requiredTools": ["npx"],
       "launchCommand": "",
       "cdpPort": 9222,
+      "cdpEndpoint": "http://127.0.0.1:9222",
       "requiredPaths": ["/"],
-      "fixHint": "Install Node/Playwright, configure launchCommand/cdpPort, and set profiles.webview.enabled=true."
+      "expectedUrlPattern": "",
+      "expectedTitle": "",
+      "rootSelector": "#app, #root, main, [data-app-root]",
+      "versionSelector": "[data-app-version], meta[name=\"app-version\"], [data-testid=\"app-version\"]",
+      "expectedVersion": "",
+      "artifactsDir": ".cache/playwright-report",
+      "evidenceFile": "eval.json",
+      "fixHint": "Install Node/Playwright, configure launchCommand/cdpPort/requiredPaths/expectedTitle/rootSelector/versionSelector, and set profiles.webview.enabled=true."
     },
     "mediaRealtime": {
       "enabled": false,
