@@ -20,6 +20,7 @@ import shlex
 import subprocess
 import sys
 import tempfile
+import tomllib
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -31,6 +32,7 @@ if str(HARNESS_DIR) not in sys.path:
 
 import brief  # noqa: E402
 import doctor  # noqa: E402
+import harness_common  # noqa: E402
 import hook_guard  # noqa: E402
 import task_ledger  # noqa: E402
 import telemetry  # noqa: E402
@@ -321,6 +323,239 @@ class BaselineKnownDefectBoundariesTests(_SandboxMixin, unittest.TestCase):
 
         bad_proc = subprocess.run([sys.executable, *tokens[1:]], cwd=TEMPLATE_ROOT, capture_output=True, text=True)
         self.assertNotEqual(bad_proc.returncode, 0)
+
+
+class ProfileMatrixAndDoctorTests(_SandboxMixin, unittest.TestCase):
+    """H0-02 tests for domain/profile matrix, manifest probing, run_logged_command, and strict doctor."""
+
+    def test_config_domains_profiles_and_scaffold_files(self):
+        cfg = harness_common.load_config(TEMPLATE_ROOT)
+        domains = cfg.get("domains") or {}
+        for name in ("frontend", "rust", "python", "contracts", "go", "persistence"):
+            self.assertIn(name, domains, f"Missing domain '{name}' in harness.config.json")
+            dcfg = domains[name]
+            self.assertIsInstance(dcfg.get("manifests"), list)
+            self.assertTrue(dcfg["manifests"], f"Domain '{name}' must define manifests")
+            self.assertIsInstance(dcfg.get("timeoutSeconds"), int)
+            self.assertGreater(dcfg["timeoutSeconds"], 0)
+            self.assertIsInstance(dcfg.get("required"), bool)
+            self.assertIsInstance(dcfg.get("checks"), list)
+            self.assertTrue(dcfg["checks"], f"Domain '{name}' must define checks")
+
+        self.assertIn("pnpm exec tsc --noEmit", domains["frontend"]["checks"])
+        self.assertIn("cargo clippy --workspace --all-targets -- -D warnings", domains["rust"]["checks"])
+        self.assertIn("cargo deny check licenses", domains["rust"]["checks"])
+        self.assertIn(
+            'python -m unittest discover -s scripts/harness -p "test_*.py"',
+            domains["python"]["checks"],
+        )
+        self.assertTrue(domains["python"].get("testDirs"))
+        self.assertEqual(domains["python"].get("harnessTestDir"), "scripts/harness/")
+        self.assertIn("buf lint", domains["contracts"]["checks"])
+        self.assertIn("python scripts/harness/verify_contracts.py", domains["contracts"]["checks"])
+        self.assertEqual(domains["go"]["prefixes"], ["services/gateway/", "cmd/", "internal/"])
+        self.assertEqual(domains["go"]["manifests"], ["go.mod"])
+        self.assertEqual(domains["go"]["checks"], ["go vet ./...", "go test ./..."])
+        self.assertEqual(domains["persistence"]["prefixes"], ["db/migrations/", "crates/storage/"])
+        self.assertEqual(domains["persistence"]["manifests"], ["db/migrations/"])
+        self.assertEqual(domains["persistence"]["checks"], ["python scripts/harness/verify_persistence.py"])
+
+        profiles = cfg.get("profiles") or {}
+        for pname in ("windowsDesktop", "webview", "mediaRealtime", "evals"):
+            self.assertIn(pname, profiles, f"Missing profile '{pname}' in harness.config.json")
+            self.assertFalse(profiles[pname]["enabled"])
+            self.assertEqual(profiles[pname].get("statusWhenDisabled"), "NOT_APPLICABLE")
+
+        # Fallback defaults when harness.config.json is absent.
+        missing_dir = self.root / "no-config-dir"
+        missing_dir.mkdir()
+        fallback = harness_common.load_config(missing_dir)
+        self.assertIn("profiles", fallback)
+
+        # deny.toml exists, parses cleanly, and allows MIT/Apache-2.0/BSD/ISC.
+        deny_path = TEMPLATE_ROOT / "deny.toml"
+        self.assertTrue(deny_path.is_file())
+        deny_doc = tomllib.loads(deny_path.read_text(encoding="utf-8"))
+        allowed_licenses = set((deny_doc.get("licenses") or {}).get("allow") or [])
+        for lic in ("MIT", "Apache-2.0", "BSD-2-Clause", "BSD-3-Clause", "ISC"):
+            self.assertIn(lic, allowed_licenses)
+
+        # protocols/buf.gen.yaml exists and targets contractSync prefixes.
+        buf_gen_path = TEMPLATE_ROOT / "protocols" / "buf.gen.yaml"
+        self.assertTrue(buf_gen_path.is_file())
+        buf_gen_text = buf_gen_path.read_text(encoding="utf-8")
+        self.assertIn("version: v2", buf_gen_text)
+        self.assertIn("plugins:", buf_gen_text)
+        self.assertIn("services/gateway/gen", buf_gen_text)
+        self.assertIn("packages/protocol/ts", buf_gen_text)
+
+    def test_detect_manifests_handles_files_and_directories(self):
+        detected_template = harness_common.detect_manifests(TEMPLATE_ROOT)
+        self.assertTrue(detected_template["contracts"]["active"])
+        self.assertIn("protocols/buf.yaml", detected_template["contracts"]["matched"])
+        self.assertFalse(detected_template["go"]["active"])
+        self.assertFalse(detected_template["persistence"]["active"])
+
+        detected_before = harness_common.detect_manifests(self.root)
+        self.assertFalse(detected_before["go"]["active"])
+        self.assertFalse(detected_before["persistence"]["active"])
+
+        (self.root / "go.mod").write_text("module example.com/gateway\n", encoding="utf-8")
+        (self.root / "db" / "migrations").mkdir(parents=True, exist_ok=True)
+        detected_after = harness_common.detect_manifests(self.root)
+        self.assertTrue(detected_after["go"]["active"])
+        self.assertEqual(detected_after["go"]["matched"], ["go.mod"])
+        self.assertTrue(detected_after["persistence"]["active"])
+        self.assertEqual(detected_after["persistence"]["matched"], ["db/migrations/"])
+
+    def test_run_logged_command_success_failure_timeout_and_validation(self):
+        # 1. Success with output > tail_lines: full log on disk, compressed tail returned.
+        res_ok = harness_common.run_logged_command(
+            [sys.executable, "-c", "for i in range(1, 26): print(f'line-{i}')"],
+            self.root,
+            "ok-cmd",
+            tail_lines=5,
+            timeout=30,
+        )
+        self.assertTrue(res_ok["ok"])
+        self.assertEqual(res_ok["returncode"], 0)
+        self.assertFalse(res_ok["timed_out"])
+        log_file = Path(res_ok["log_path"])
+        self.assertTrue(log_file.is_file())
+        self.assertIn(".cache/logs/", res_ok["log_relpath"])
+        log_text = log_file.read_text(encoding="utf-8")
+        self.assertIn("line-1", log_text)
+        self.assertIn("line-25", log_text)
+        self.assertEqual(len(res_ok["tail_lines"]), 5)
+        self.assertIn("line-25", res_ok["tail"])
+        self.assertNotIn("line-1\n", res_ok["tail"])
+        self.assertTrue(res_ok["truncated"])
+
+        # 2. Non-zero exit writes stderr and returns ok=False + non-zero returncode.
+        res_fail = harness_common.run_logged_command(
+            [sys.executable, "-c", "import sys; print('boom-err', file=sys.stderr); sys.exit(3)"],
+            self.root,
+            "fail-cmd",
+            tail_lines=10,
+            timeout=30,
+        )
+        self.assertFalse(res_fail["ok"])
+        self.assertEqual(res_fail["returncode"], 3)
+        self.assertIn("boom-err", res_fail["tail"])
+        self.assertIn("boom-err", Path(res_fail["log_path"]).read_text(encoding="utf-8"))
+
+        # 3. Timeout returns timed_out=True and non-zero returncode while logging.
+        res_to = harness_common.run_logged_command(
+            [sys.executable, "-c", "import time; print('starting', flush=True); time.sleep(5)"],
+            self.root,
+            "timeout-cmd",
+            tail_lines=10,
+            timeout=0.2,
+        )
+        self.assertFalse(res_to["ok"])
+        self.assertTrue(res_to["timed_out"])
+        self.assertNotEqual(res_to["returncode"], 0)
+        self.assertTrue(Path(res_to["log_path"]).is_file())
+
+        # 4. Missing executable returns ok=False cleanly and writes log.
+        res_missing = harness_common.run_logged_command(
+            ["definitely_missing_harness_binary_xyz_123"],
+            self.root,
+            "missing-bin",
+            tail_lines=5,
+            timeout=10,
+        )
+        self.assertFalse(res_missing["ok"])
+        self.assertNotEqual(res_missing["returncode"], 0)
+        self.assertTrue(Path(res_missing["log_path"]).is_file())
+
+        # 5. Boundary: tail_lines=0 returns empty tail while still writing full log.
+        res_zero = harness_common.run_logged_command(
+            [sys.executable, "-c", "print('hello-zero')"],
+            self.root,
+            "zero-tail",
+            tail_lines=0,
+            timeout=10,
+        )
+        self.assertTrue(res_zero["ok"])
+        self.assertEqual(res_zero["tail"], "")
+        self.assertEqual(res_zero["tail_lines"], [])
+        self.assertIn("hello-zero", Path(res_zero["log_path"]).read_text(encoding="utf-8"))
+
+        # 6. Negative: string commands (shell=True style) or empty argv are rejected.
+        with self.assertRaises(ValueError):
+            harness_common.run_logged_command("echo forbidden", self.root, "bad-str")  # type: ignore[arg-type]
+        with self.assertRaises(ValueError):
+            harness_common.run_logged_command([], self.root, "bad-empty")
+
+    def test_doctor_profiles_and_strict_mode(self):
+        # Core strict passes on template root even when optional OSS tools are missing.
+        with patch("shutil.which", side_effect=lambda name: f"/bin/{name}" if name in {"git", "python"} else None):
+            out_core = io.StringIO()
+            with contextlib.redirect_stdout(out_core):
+                rc_core = doctor.main(["--profile", "core", "--strict", "--root", str(TEMPLATE_ROOT), "--json"])
+            self.assertEqual(rc_core, 0)
+            rep_core = json.loads(out_core.getvalue())
+            self.assertTrue(rep_core["coreReady"])
+            self.assertTrue(rep_core["profileReady"])
+            self.assertEqual(rep_core["profiles"]["core"]["status"], "enabled")
+            self.assertEqual(rep_core["profiles"]["core"]["missing"], [])
+            self.assertEqual(rep_core["profiles"]["windowsDesktop"]["status"], "disabled")
+            self.assertEqual(rep_core["profiles"]["windowsDesktop"]["effective_status"], "NOT_APPLICABLE")
+            self.assertIn("fix_hint", rep_core["profiles"]["windowsDesktop"])
+
+            # Full non-strict succeeds when core is ready, while reporting missing tools.
+            out_full_non = io.StringIO()
+            with contextlib.redirect_stdout(out_full_non):
+                rc_full_non = doctor.main(["--profile", "full", "--root", str(TEMPLATE_ROOT), "--json"])
+            self.assertEqual(rc_full_non, 0)
+            rep_full_non = json.loads(out_full_non.getvalue())
+            self.assertFalse(rep_full_non["profileReady"])
+            self.assertIn("gitleaks", rep_full_non["profiles"]["full"]["missing"])
+            self.assertIn("buf", rep_full_non["profiles"]["full"]["missing"])
+
+            # Full strict fails non-zero and prints missing tools + fix_hint.
+            out_full_strict = io.StringIO()
+            with contextlib.redirect_stdout(out_full_strict):
+                rc_full_strict = doctor.main(["--profile", "full", "--strict", "--root", str(TEMPLATE_ROOT)])
+            self.assertNotEqual(rc_full_strict, 0)
+            txt = out_full_strict.getvalue()
+            self.assertIn("gitleaks", txt)
+            self.assertIn("buf", txt)
+            self.assertIn("fix_hint", txt)
+            self.assertIn("disabled", txt)
+
+            # Devbox and CI strict also fail when required tools are missing.
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertNotEqual(doctor.main(["--profile", "devbox", "--strict", "--root", str(TEMPLATE_ROOT)]), 0)
+                self.assertNotEqual(doctor.main(["--profile", "ci", "--strict", "--root", str(TEMPLATE_ROOT)]), 0)
+
+        # Full strict passes when all required tools are available.
+        with patch("shutil.which", side_effect=lambda name: f"/bin/{name}"):
+            out_all = io.StringIO()
+            with contextlib.redirect_stdout(out_all):
+                rc_all = doctor.main(["--profile", "full", "--strict", "--root", str(TEMPLATE_ROOT), "--json"])
+            self.assertEqual(rc_all, 0)
+            rep_all = json.loads(out_all.getvalue())
+            self.assertTrue(rep_all["profileReady"])
+            self.assertEqual(rep_all["profiles"]["full"]["missing"], [])
+
+        # Enabled host profile in sandbox fails core --strict if its required tool is missing.
+        cfg = json.loads((self.root / "harness.config.json").read_text(encoding="utf-8"))
+        cfg["profiles"]["evals"]["enabled"] = True
+        cfg["profiles"]["evals"]["requiredTools"] = ["missing_eval_tool_abc"]
+        cfg["profiles"]["evals"]["fixHint"] = "Install eval runner."
+        (self.root / "harness.config.json").write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+
+        out_host = io.StringIO()
+        with contextlib.redirect_stdout(out_host):
+            rc_host = doctor.main(["--profile", "core", "--strict", "--root", str(self.root), "--json"])
+        self.assertNotEqual(rc_host, 0)
+        rep_host = json.loads(out_host.getvalue())
+        self.assertFalse(rep_host["profileReady"])
+        self.assertEqual(rep_host["profiles"]["evals"]["status"], "enabled")
+        self.assertIn("missing_eval_tool_abc", rep_host["profiles"]["evals"]["missing"])
+        self.assertIn("missing_eval_tool_abc", rep_host["missingRequired"])
 
 
 if __name__ == "__main__":

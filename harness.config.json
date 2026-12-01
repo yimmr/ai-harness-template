@@ -31,30 +31,114 @@
       "hint": "Modify schema + regenerate protocol bindings together before implementing callers."
     }
   ],
+  "profiles": {
+    "windowsDesktop": {
+      "enabled": false,
+      "statusWhenDisabled": "NOT_APPLICABLE",
+      "description": "Windows native desktop shell (Rust/Win32/Tauri) host verification",
+      "requiredTools": ["cargo"],
+      "manifests": ["src-tauri/Cargo.toml"],
+      "fixHint": "Install Rust MSVC toolchain and set profiles.windowsDesktop.enabled=true when host shell source exists."
+    },
+    "webview": {
+      "enabled": false,
+      "statusWhenDisabled": "NOT_APPLICABLE",
+      "description": "WebView2 / CDP live browser surface verification",
+      "requiredTools": ["npx"],
+      "launchCommand": "",
+      "cdpPort": 9222,
+      "requiredPaths": ["/"],
+      "fixHint": "Install Node/Playwright, configure launchCommand/cdpPort, and set profiles.webview.enabled=true."
+    },
+    "mediaRealtime": {
+      "enabled": false,
+      "statusWhenDisabled": "NOT_APPLICABLE",
+      "description": "Native realtime audio/video callback and frame latency benchmark gate",
+      "requiredTools": ["cargo"],
+      "perfBaselinePath": ".ai/perf-baseline.json",
+      "fixHint": "Enable profiles.mediaRealtime.enabled=true once native audio/video benchmarks emit JSON metrics."
+    },
+    "evals": {
+      "enabled": false,
+      "statusWhenDisabled": "NOT_APPLICABLE",
+      "description": "Offline AI safety, prompt injection, and structured output eval suite",
+      "requiredTools": ["python", "npx"],
+      "configPath": "evals/promptfooconfig.yaml",
+      "fixHint": "Enable profiles.evals.enabled=true once offline provider and promptfoo suite are configured."
+    }
+  },
   "domains": {
     "frontend": {
       "prefixes": ["apps/", "packages/ui/", "src/", "tests/e2e/"],
       "exact": ["package.json", "pnpm-lock.yaml", "playwright.config.ts"],
+      "manifests": ["package.json"],
+      "testDirs": ["tests/e2e/"],
       "rules": [".agents/rules/frontend-ui.md"],
-      "checks": ["pnpm check", "pnpm test"]
+      "checks": ["pnpm exec tsc --noEmit", "pnpm check", "pnpm test"],
+      "timeoutSeconds": 180,
+      "required": true
     },
     "rust": {
       "prefixes": ["crates/", "src-tauri/"],
       "exact": ["Cargo.toml", "Cargo.lock", "deny.toml"],
+      "manifests": ["Cargo.toml"],
+      "testDirs": ["crates/", "src-tauri/"],
       "rules": [".agents/rules/native-rust.md"],
-      "checks": ["cargo check", "cargo test"]
+      "checks": [
+        "cargo check --workspace --all-targets",
+        "cargo clippy --workspace --all-targets -- -D warnings",
+        "cargo test --workspace",
+        "cargo deny check licenses"
+      ],
+      "timeoutSeconds": 300,
+      "required": true
     },
     "python": {
       "prefixes": ["services/model-adapters/", "evals/"],
       "exact": ["pyproject.toml", "uv.lock"],
+      "manifests": ["pyproject.toml"],
+      "testDirs": ["services/model-adapters/tests/", "evals/providers/"],
+      "harnessTestDir": "scripts/harness/",
       "rules": [".agents/rules/contracts-and-services.md"],
-      "checks": ["ruff check .", "python -m unittest"]
+      "checks": [
+        "ruff check .",
+        "python -m unittest discover -s scripts/harness -p \"test_*.py\""
+      ],
+      "timeoutSeconds": 180,
+      "required": true
     },
     "contracts": {
       "prefixes": ["protocols/"],
-      "exact": ["buf.yaml"],
+      "exact": ["protocols/buf.yaml", "protocols/buf.gen.yaml", "buf.yaml"],
+      "manifests": ["protocols/buf.yaml", "buf.yaml"],
+      "testDirs": ["tests/fixtures/contracts/"],
       "rules": [".agents/rules/contracts-and-services.md"],
-      "checks": ["buf lint"]
+      "checks": [
+        "buf lint",
+        "python scripts/harness/verify_contracts.py"
+      ],
+      "timeoutSeconds": 120,
+      "required": true
+    },
+    "go": {
+      "prefixes": ["services/gateway/", "cmd/", "internal/"],
+      "exact": ["go.mod", "go.sum"],
+      "manifests": ["go.mod"],
+      "testDirs": ["services/gateway/", "cmd/", "internal/"],
+      "rules": [".agents/rules/contracts-and-services.md"],
+      "checks": ["go vet ./...", "go test ./..."],
+      "timeoutSeconds": 180,
+      "required": true
+    },
+    "persistence": {
+      "prefixes": ["db/migrations/", "crates/storage/"],
+      "exact": [],
+      "manifests": ["db/migrations/"],
+      "testDirs": ["tests/fixtures/migrations/", "db/migrations/"],
+      "rules": [".agents/rules/contracts-and-services.md"],
+      "checks": ["python scripts/harness/verify_persistence.py"],
+      "timeoutSeconds": 120,
+      "required": true
     }
   },
   "ignoreDomainPrefixes": [

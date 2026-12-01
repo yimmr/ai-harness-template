@@ -1,13 +1,20 @@
 """Shared stdlib helpers for the AI harness modules."""
 from __future__ import annotations
 
+import itertools
 import json
 import os
+import re
+import shutil
 import subprocess
+import sys
+import time
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 
 DEFAULT_ROOT = Path(__file__).resolve().parents[2]
+_LOG_SEQ = itertools.count(1)
 
 
 def load_config(root: Path) -> dict[str, Any]:
@@ -24,6 +31,7 @@ def load_config(root: Path) -> dict[str, Any]:
         "protectedPaths": [],
         "hugeReadGuard": [".ai/archive/", "dist/", "target/"],
         "contractSync": [],
+        "profiles": {},
         "domains": {},
         "ignoreDomainPrefixes": [".ai/", ".agents/", "docs/", "scripts/harness/"],
     }
@@ -81,3 +89,144 @@ def changed_paths(root: Path, base_ref: str | None = None) -> list[str]:
         if commit:
             paths += nul_git("diff", "--name-only", "-z", "--no-renames", commit, "HEAD", "--")
     return sorted({p for p in paths if p})
+
+
+def detect_manifests(root: Path, cfg: dict[str, Any] | None = None) -> dict[str, dict[str, Any]]:
+    """Probe domain manifests (files or directories) under root."""
+    loaded = cfg if cfg is not None else load_config(root)
+    domains_cfg = loaded.get("domains") or {}
+    results: dict[str, dict[str, Any]] = {}
+    for dname, dcfg in domains_cfg.items():
+        if not isinstance(dcfg, dict):
+            continue
+        manifests = [str(m) for m in (dcfg.get("manifests") or []) if m]
+        matched: list[str] = []
+        for entry in manifests:
+            if entry.endswith("/"):
+                if (root / entry.rstrip("/")).is_dir():
+                    matched.append(entry)
+            elif (root / entry).exists():
+                matched.append(entry)
+        results[str(dname)] = {
+            "manifests": manifests,
+            "matched": matched,
+            "active": bool(matched),
+            "required": bool(dcfg.get("required", False)),
+            "timeoutSeconds": int(dcfg.get("timeoutSeconds") or 180),
+        }
+    return results
+
+
+def _decode_partial(raw: str | bytes | None) -> str:
+    if raw is None:
+        return ""
+    if isinstance(raw, bytes):
+        return raw.decode("utf-8", errors="replace")
+    return raw
+
+
+def _resolve_argv0(exe: str) -> str:
+    if os.path.sep in exe or "/" in exe:
+        return exe
+    resolved = shutil.which(exe)
+    if resolved:
+        return resolved
+    if exe in {"python", "python3"}:
+        return sys.executable
+    return exe
+
+
+def run_logged_command(
+    cmd: Sequence[str],
+    cwd: Path | str,
+    tag: str,
+    tail_lines: int = 40,
+    timeout: int | float = 180,
+    log_root: Path | str | None = None,
+) -> dict[str, Any]:
+    """Run argv command without shell=True, persist full log to .cache/logs/, and return tail summary."""
+    if isinstance(cmd, (str, bytes)) or not isinstance(cmd, Sequence):
+        raise ValueError("cmd must be a non-empty argv sequence of strings; shell strings are forbidden")
+    argv = list(cmd)
+    if not argv or any(not isinstance(a, str) for a in argv) or not argv[0].strip():
+        raise ValueError("cmd must contain non-empty string executable and string arguments")
+    if tail_lines < 0:
+        raise ValueError("tail_lines must be >= 0")
+    if timeout <= 0:
+        raise ValueError("timeout must be > 0")
+
+    cwd_path = Path(cwd)
+    base_root = Path(log_root) if log_root is not None else cwd_path
+    logs_dir = base_root / ".cache" / "logs"
+    logs_dir.mkdir(parents=True, exist_ok=True)
+
+    safe_tag = re.sub(r"[^A-Za-z0-9_.-]+", "_", tag.strip() or "cmd").strip("_") or "cmd"
+    ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    log_path = logs_dir / f"{safe_tag}-{ts}-{os.getpid()}-{next(_LOG_SEQ)}.log"
+
+    exec_argv = [_resolve_argv0(argv[0]), *argv[1:]]
+    started_at = datetime.now(timezone.utc).isoformat()
+    t0 = time.monotonic()
+    timed_out = False
+    returncode = 1
+    output = ""
+
+    try:
+        proc = subprocess.run(
+            exec_argv,
+            cwd=cwd_path,
+            shell=False,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+        )
+        returncode = proc.returncode
+        output = proc.stdout or ""
+    except subprocess.TimeoutExpired as exc:
+        timed_out = True
+        returncode = 124
+        partial = _decode_partial(exc.output)
+        output = f"{partial}\n[TIMEOUT] Command exceeded {timeout}s limit.\n".lstrip("\n")
+    except OSError as exc:
+        returncode = 127
+        output = f"[EXEC_ERROR] Failed to execute '{argv[0]}': {exc}\n"
+
+    elapsed = time.monotonic() - t0
+    header = "\n".join([
+        f"# tag: {tag}",
+        f"# started_at: {started_at}",
+        f"# cwd: {cwd_path}",
+        f"# command: {json.dumps(argv, ensure_ascii=False)}",
+        f"# returncode: {returncode} | timed_out: {timed_out} | duration_seconds: {elapsed:.3f}",
+        "-" * 72,
+    ])
+    full_log = f"{header}\n{output}"
+    if not full_log.endswith("\n"):
+        full_log += "\n"
+    log_path.write_text(full_log, encoding="utf-8")
+
+    all_lines = output.splitlines()
+    tail_slice = all_lines[-tail_lines:] if tail_lines > 0 else []
+    try:
+        log_relpath = log_path.resolve().relative_to(base_root.resolve()).as_posix()
+    except ValueError:
+        log_relpath = str(log_path)
+
+    return {
+        "ok": returncode == 0 and not timed_out,
+        "returncode": returncode,
+        "timed_out": timed_out,
+        "duration_seconds": round(elapsed, 3),
+        "duration_ms": int(round(elapsed * 1000)),
+        "command": argv,
+        "tag": tag,
+        "log_path": str(log_path),
+        "log_relpath": log_relpath,
+        "tail": "\n".join(tail_slice),
+        "tail_lines": tail_slice,
+        "total_lines": len(all_lines),
+        "truncated": len(all_lines) > tail_lines if tail_lines > 0 else bool(all_lines),
+    }
