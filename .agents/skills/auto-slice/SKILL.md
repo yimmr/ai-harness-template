@@ -36,3 +36,13 @@ description: Execute one vertical slice using the deterministic 8-stage blueprin
    `python scripts/harness/blueprint.py finish <ID> --commit <SHA>`
    校验全套证据 `worktree_tree_hash == <SHA>^{tree}` 后写入 `final.json` 并归档至 `.ai/archive/tasks-done.jsonl`。
 5. 若进程意外中断，先执行 `python scripts/harness/blueprint.py status <ID>`，再运行 `python scripts/harness/blueprint.py recover <ID>` 从最后已验证状态恢复（严禁跳过未过门禁）。
+
+## Step 5: Harness 自举保护、8 类根因闭环与 Drift GC
+1. **Harness 自举保护（修改 `scripts/harness/` 时强制执行）**：
+   - 修改前必须先保留并跑通上一基线全量测试：`python -m unittest discover -s scripts/harness -p "test_*.py" -v`。
+   - 仅使用 Python 标准库，先写负向/边界测试再写最小实现；修改后必须验证新脚本与全量基线回归并记录前后对比结果，方可进入 `gate` / `review`。
+2. **8 类根因标记与复发建任务（禁止叠长 Prompt）**：
+   - 门禁失败、Review 退回或逃逸缺陷须通过 `telemetry.py record-failure` / `record-defect` 标记 8 类根因之一：`spec_gap`、`contract_gap`、`env_issue`、`context_rot`、`impl_bug`、`gate_gap`、`eval_blindspot`、`review_miss`。
+   - 运行 `python scripts/harness/telemetry.py hotspots` 排查热点；同一根因多次复发（默认 `>= 2` 次）必须执行 `python scripts/harness/telemetry.py hotspots --create-tasks` 在 `.ai/tasks.json` 建工程改进任务修补脚本/门禁/Evals/契约底座，严禁靠在 `AGENTS.md` 或 Prompt 叠长文字掩盖。
+3. **本地按需 Drift GC（防漂移与存量还债）**：
+   - 按需运行 `python scripts/harness/drift_gc.py` 确定性扫描死代码、未用依赖、`.ai/legacy-baseline.json` 存量债与边界违规，按模块生成 `L1` `TODO` 还债切片写入 `.ai/tasks.json` 持续清零。

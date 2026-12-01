@@ -17,3 +17,7 @@
 - **L2**（跨模块/持久化/API/协议）：Gate `PASS` + 独立 Reviewer `PASS`。
 - **L3**（安全/密钥/隐私/迁移/实时音视频/ADR/许可/发布）：Gate `PASS` + Verifier/Evals + Reviewer `PASS` + `WAITING_HUMAN` 审批；任何级别触碰 `humanGateWatchPaths`（如 `Cargo.toml`/`package.json`/`deny.toml`/`docs/adr/`）自动升格触发 `WAITING_HUMAN`。
 - **工作区外人类审批**：回执仅由人类在独立终端执行 `task_ledger.py approve` 写入工作区外 `~/.ai-harness-approvals/<projectName>/<TASK_ID>.json`（支持 `HARNESS_APPROVAL_DIR`）；`hook_guard.py` 物理禁止 Agent 写工作区外路径或自调审批命令，`task_ledger.py` 只读核验 `worktree_tree_hash`（业务改动即失效）。
+
+## 4. Harness 自举保护与根因自进化
+- **自举保护**：修改 `scripts/harness/` 前先跑通上一基线全量单测并留存记录，改后跑通新脚本与全量回归验证对比结果后方可放行。
+- **复发修底座**：门禁/Review/逃逸缺陷按 8 类根因标记；同类复发（>=2 次）须在 `.ai/tasks.json` 建工程修补任务或运行 `drift_gc.py` 还债，严禁叠长 Prompt 掩盖。

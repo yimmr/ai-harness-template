@@ -43,6 +43,28 @@ DORA_EVENT_TYPES = frozenset({
 })
 KNOWN_EVENT_TYPES = DORA_EVENT_TYPES | frozenset({"breaker_reset", "review_pass"})
 VALID_GROUP_BY = frozenset({"task", "domain", "risk", "all"})
+ROOT_CAUSES = (
+    "spec_gap",
+    "contract_gap",
+    "env_issue",
+    "context_rot",
+    "impl_bug",
+    "gate_gap",
+    "eval_blindspot",
+    "review_miss",
+)
+VALID_ROOT_CAUSES = frozenset(ROOT_CAUSES)
+VALID_FAILURE_STAGES = frozenset({"gate", "review", "repair"})
+ROOT_CAUSE_RECOMMENDATIONS: dict[str, str] = {
+    "spec_gap": "Tighten task Spec boundaries/negative constraints before implementation",
+    "contract_gap": "Lock schema/API contract first and regenerate bindings + contract fixtures",
+    "env_issue": "Harden doctor/Devbox toolchain checks and deterministic env configuration",
+    "context_rot": "Enforce brief.py focused loading, 150k/180k handoff, and smaller slices",
+    "impl_bug": "Add targeted regression tests before patching implementation logic",
+    "gate_gap": "Extend verify_router.py / Semgrep deterministic completion gate checks",
+    "eval_blindspot": "Add adversarial offline eval cases in evals/suites/ to close blindspot",
+    "review_miss": "Update isolated Reviewer checklist and review-packet diff coverage",
+}
 
 _TASK_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
@@ -274,24 +296,39 @@ def resolve_conversation_attribution(
     return task_id, role, source
 
 
+def validate_root_cause(root_cause: str) -> str:
+    """Validate and normalize one of the 8 canonical root-cause classes."""
+    rc = str(root_cause or "").strip().lower()
+    if rc not in VALID_ROOT_CAUSES:
+        raise ValueError(f"Invalid root_cause {root_cause!r}; expected one of: {', '.join(ROOT_CAUSES)}")
+    return rc
+
+
 def record_event(
     root: Path,
     event_type: str,
     *,
     task_id: str | None = None,
     details: dict[str, Any] | None = None,
+    root_cause: str | None = None,
     lock_timeout: float = 10.0,
 ) -> Path:
     """Append a structured harness telemetry event to .cache/telemetry/events.jsonl."""
     active = read_active_task(root)
     eff_task = task_id or (str(active["task_id"]) if active else "unassigned")
+    eff_details = dict(details) if details else {}
+    if root_cause is not None:
+        eff_details["root_cause"] = validate_root_cause(root_cause)
+    elif "root_cause" in eff_details and eff_details["root_cause"] is not None:
+        eff_details["root_cause"] = validate_root_cause(str(eff_details["root_cause"]))
+
     row: dict[str, Any] = {
         "ts": _utc_now_iso(),
         "event": str(event_type),
         "task_id": eff_task,
     }
-    if details:
-        row["details"] = _redact_obj(dict(details))
+    if eff_details:
+        row["details"] = _redact_obj(eff_details)
     out = root / EVENTS_REL
     out.parent.mkdir(parents=True, exist_ok=True)
     with acquire_lock(root / EVENTS_LOCK_REL, timeout=lock_timeout):
@@ -304,18 +341,26 @@ def record_defect(
     root: Path,
     task_id: str,
     *,
-    category: str,
+    category: str = "",
+    root_cause: str | None = None,
     note: str = "",
     severity: str = "",
     commit_sha: str = "",
     domain: str = "",
     risk_level: str = "",
 ) -> dict[str, Any]:
-    """Record an escaped_defect event linked to task_id and its final.json evidence if present."""
+    """Record an escaped_defect event linked to task_id and optional 8-class root_cause."""
     tid = _validate_task_id(task_id)
+    eff_rc: str | None = None
+    if root_cause is not None:
+        eff_rc = validate_root_cause(root_cause)
     cat = str(category or "").strip()
+    if not cat and eff_rc:
+        cat = eff_rc
     if not cat:
-        raise ValueError("defect category must be non-empty")
+        raise ValueError("defect category or root_cause must be non-empty")
+    if eff_rc is None and cat.lower() in VALID_ROOT_CAUSES:
+        eff_rc = cat.lower()
     clean_note = _redact_secrets(str(note or "").strip())
 
     final_path = root / RUNS_REL / tid / "final.json"
@@ -333,6 +378,8 @@ def record_defect(
             pass
 
     details: dict[str, Any] = {"category": cat, "note": clean_note}
+    if eff_rc:
+        details["root_cause"] = eff_rc
     if severity.strip():
         details["severity"] = severity.strip()
     if domain.strip():
@@ -345,7 +392,7 @@ def record_defect(
         details["final_evidence_path"] = final_rel
 
     events_path = record_event(root, "escaped_defect", task_id=tid, details=details)
-    return {
+    res: dict[str, Any] = {
         "ok": True,
         "task_id": tid,
         "event": "escaped_defect",
@@ -353,6 +400,57 @@ def record_defect(
         "note": clean_note,
         "events_path": events_path.relative_to(root).as_posix(),
         "final_evidence_path": final_rel,
+    }
+    if eff_rc:
+        res["root_cause"] = eff_rc
+    return res
+
+
+def record_failure(
+    root: Path,
+    task_id: str,
+    *,
+    stage: str = "gate",
+    root_cause: str,
+    note: str = "",
+    domain: str = "",
+    risk_level: str = "",
+    verdict: str = "FAIL",
+    findings: int = 0,
+) -> dict[str, Any]:
+    """Record a gate/review/repair failure tagged with one of the 8 canonical root causes."""
+    tid = _validate_task_id(task_id)
+    eff_stage = str(stage or "").strip().lower()
+    if eff_stage not in VALID_FAILURE_STAGES:
+        raise ValueError(f"Invalid failure stage {stage!r}; expected one of: {', '.join(sorted(VALID_FAILURE_STAGES))}")
+    eff_rc = validate_root_cause(root_cause)
+    clean_note = _redact_secrets(str(note or "").strip())
+
+    event_map = {"gate": "gate_fail", "review": "review_return", "repair": "repair_attempt"}
+    event_type = event_map[eff_stage]
+    details: dict[str, Any] = {
+        "stage": eff_stage,
+        "root_cause": eff_rc,
+        "note": clean_note,
+    }
+    if domain.strip():
+        details["domain"] = domain.strip()
+        details["domains"] = [domain.strip()]
+    if risk_level.strip():
+        details["risk_level"] = risk_level.strip()
+    if eff_stage == "review":
+        details["verdict"] = str(verdict or "FAIL").strip().upper() or "FAIL"
+        details["findings"] = max(0, int(findings))
+
+    events_path = record_event(root, event_type, task_id=tid, details=details)
+    return {
+        "ok": True,
+        "task_id": tid,
+        "event": event_type,
+        "stage": eff_stage,
+        "root_cause": eff_rc,
+        "note": clean_note,
+        "events_path": events_path.relative_to(root).as_posix(),
     }
 
 
@@ -1434,6 +1532,7 @@ def compute_dora_summary(
 
     # Strip internal scratch keys from returned rows
     clean_tasks = [{k: v for k, v in r.items() if not k.startswith("_")} for r in by_task_rows]
+    hotspots = compute_root_cause_hotspots(root=root, events=raw_events, task_filter=task_filter)
     return {
         "pricing": {
             "version": eff_pricing.get("version"),
@@ -1444,7 +1543,197 @@ def compute_dora_summary(
         "by_domain": by_domain,
         "by_risk": by_risk,
         "overall": overall,
+        "root_cause_hotspots": hotspots,
     }
+
+
+def compute_root_cause_hotspots(
+    root: Path | None = None,
+    *,
+    events: list[dict[str, Any]] | None = None,
+    threshold: int = 2,
+    task_filter: str | None = None,
+) -> dict[str, Any]:
+    """Rank the 8 canonical root-cause classes across gate/review/repair/defect events."""
+    if isinstance(threshold, bool) or not isinstance(threshold, int) or threshold < 1:
+        raise ValueError(f"threshold must be an integer >= 1 (got {threshold!r})")
+    raw_events = events if events is not None else (load_events(root) if root is not None else [])
+    tf = task_filter.strip() if task_filter else ""
+
+    buckets: dict[str, dict[str, Any]] = {
+        rc: {
+            "count": 0,
+            "by_event": defaultdict(int),
+            "task_ids": set(),
+            "domains": set(),
+            "latest_ts": "",
+            "notes": [],
+        }
+        for rc in ROOT_CAUSES
+    }
+    unclassified = 0
+    unclassified_event_types = {"gate_fail", "review_return", "escaped_defect"}
+
+    for ev in raw_events:
+        if not isinstance(ev, dict):
+            continue
+        tid = str(ev.get("task_id") or "unassigned")
+        if tf and tid != tf:
+            continue
+        ename = str(ev.get("event") or "")
+        det = ev.get("details") if isinstance(ev.get("details"), dict) else {}
+
+        raw_rc = str(det.get("root_cause") or "").strip().lower()
+        if not raw_rc and ename == "escaped_defect":
+            cat = str(det.get("category") or "").strip().lower()
+            if cat in VALID_ROOT_CAUSES:
+                raw_rc = cat
+
+        if raw_rc in VALID_ROOT_CAUSES:
+            b = buckets[raw_rc]
+            b["count"] += 1
+            b["by_event"][ename] += 1
+            b["task_ids"].add(tid)
+            if isinstance(det.get("domain"), str) and det["domain"].strip():
+                b["domains"].add(det["domain"].strip())
+            if isinstance(det.get("domains"), list):
+                for d in det["domains"]:
+                    ds = str(d or "").strip()
+                    if ds:
+                        b["domains"].add(ds)
+            ts = str(ev.get("ts") or "")
+            if ts > b["latest_ts"]:
+                b["latest_ts"] = ts
+            note = str(det.get("note") or "").strip()
+            if note and note not in b["notes"] and len(b["notes"]) < 5:
+                b["notes"].append(note)
+        elif ename in unclassified_event_types:
+            unclassified += 1
+
+    ranked = sorted(
+        ((rc, b) for rc, b in buckets.items() if b["count"] > 0),
+        key=lambda item: (-item[1]["count"], item[0]),
+    )
+    hotspots: list[dict[str, Any]] = []
+    for idx, (rc, b) in enumerate(ranked, start=1):
+        cnt = int(b["count"])
+        hotspots.append(
+            {
+                "rank": idx,
+                "root_cause": rc,
+                "count": cnt,
+                "recurring": cnt >= threshold,
+                "by_event": dict(sorted(b["by_event"].items())),
+                "task_ids": sorted(b["task_ids"]),
+                "domains": sorted(b["domains"]),
+                "latest_ts": b["latest_ts"] or None,
+                "notes": list(b["notes"]),
+                "recommended_action": ROOT_CAUSE_RECOMMENDATIONS[rc],
+            }
+        )
+
+    return {
+        "threshold": threshold,
+        "total_classified_failures": sum(b["count"] for b in buckets.values()),
+        "unclassified_failures": unclassified,
+        "recurring_classes": [h["root_cause"] for h in hotspots if h["recurring"]],
+        "hotspots": hotspots,
+        "counts_by_class": {rc: int(buckets[rc]["count"]) for rc in ROOT_CAUSES},
+    }
+
+
+def format_root_cause_hotspots(report: dict[str, Any]) -> str:
+    """Format the 8-class root-cause hotspot ranking as a compact CLI table."""
+    rows = report.get("hotspots") or []
+    if not rows:
+        return (
+            f"No classified root-cause failures recorded "
+            f"(unclassified={int(report.get('unclassified_failures') or 0)})."
+        )
+    lines = [
+        "RANK  ROOT_CAUSE       COUNT  RECURRING  EVENTS                        TASKS               ACTION",
+        "----  ---------------  -----  ---------  ----------------------------  ------------------  ----------------------------------------",
+    ]
+    for r in rows:
+        ev_str = ", ".join(f"{k}:{v}" for k, v in (r.get("by_event") or {}).items()) or "-"
+        tasks_str = ", ".join(r.get("task_ids") or []) or "-"
+        if len(ev_str) > 28:
+            ev_str = ev_str[:25] + "..."
+        if len(tasks_str) > 18:
+            tasks_str = tasks_str[:15] + "..."
+        lines.append(
+            f"{int(r['rank']):<4}  {str(r['root_cause']):<15}  {int(r['count']):<5}  "
+            f"{('YES' if r.get('recurring') else 'no'):<9}  {ev_str:<28}  {tasks_str:<18}  "
+            f"{str(r.get('recommended_action') or '-')}"
+        )
+    lines.append(
+        f"\nTOTAL_CLASSIFIED={int(report.get('total_classified_failures') or 0)} "
+        f"UNCLASSIFIED={int(report.get('unclassified_failures') or 0)} "
+        f"RECURRING(>= {int(report.get('threshold') or 2)})={','.join(report.get('recurring_classes') or []) or 'none'}"
+    )
+    return "\n".join(lines)
+
+
+def create_recurring_root_cause_tasks(
+    root: Path,
+    *,
+    threshold: int = 2,
+    events: list[dict[str, Any]] | None = None,
+    hotspots_report: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    """Create deduplicated L1 engineering-fix tasks in .ai/tasks.json for recurring root causes."""
+    report = hotspots_report or compute_root_cause_hotspots(root, events=events, threshold=threshold)
+    recurring = [h for h in (report.get("hotspots") or []) if h.get("recurring")]
+    if not recurring:
+        return []
+
+    import task_ledger  # local import avoids circular dependency with task_ledger
+
+    created: list[dict[str, Any]] = []
+    with acquire_lock(root / task_ledger.LOCK_REL):
+        doc = task_ledger.load_tasks_doc(root)
+        existing_tasks = doc["tasks"]
+        archived_rows = task_ledger._read_archive_rows(root)
+
+        active_ids = {str(t.get("id") or "").lower() for t in existing_tasks if t.get("status") != "ABORTED"}
+        archived_ids = {str(r.get("id") or "").lower() for r in archived_rows}
+        existing_rc = {
+            str(t.get("rootCause") or "").lower()
+            for t in existing_tasks
+            if t.get("source") == "root_cause_hotspot" and t.get("status") != "ABORTED"
+        }
+
+        for h in recurring:
+            rc = str(h["root_cause"])
+            tid = f"HARNESS-RC-{rc.upper().replace('_', '-')}"
+            if tid.lower() in active_ids or tid.lower() in archived_ids or rc.lower() in existing_rc:
+                continue
+            action = str(h.get("recommended_action") or ROOT_CAUSE_RECOMMENDATIONS[rc])
+            new_task: dict[str, Any] = {
+                "id": tid,
+                "title": f"L1 Harness Fix: remediate recurring {rc} ({h['count']}x)",
+                "riskLevel": "L1",
+                "status": "TODO",
+                "deps": [],
+                "boundaries": ["scripts/harness/", ".agents/"],
+                "specPath": f".ai/specs/{tid}.md",
+                "acceptance": f"{action}; root-cause regression test passes without prompt bloat.",
+                "owner": None,
+                "baseCommit": None,
+                "specHash": None,
+                "repairAttempts": 0,
+                "source": "root_cause_hotspot",
+                "rootCause": rc,
+                "occurrences": int(h["count"]),
+            }
+            existing_tasks.append(new_task)
+            created.append(new_task)
+            active_ids.add(tid.lower())
+            existing_rc.add(rc.lower())
+
+        if created:
+            task_ledger.save_tasks_doc(root, doc)
+    return created
 
 
 def _render_task_table(rows: list[dict[str, Any]]) -> list[str]:
@@ -1582,13 +1871,32 @@ def main(argv: list[str] | None = None) -> int:
     p_def = sub.add_parser("record-defect")
     p_def.add_argument("task_pos", nargs="?", default="")
     p_def.add_argument("--task", default="")
-    p_def.add_argument("--category", required=True)
+    p_def.add_argument("--category", default="")
+    p_def.add_argument("--root-cause", default=None)
     p_def.add_argument("--note", default="")
     p_def.add_argument("--severity", default="")
     p_def.add_argument("--domain", default="")
     p_def.add_argument("--risk", default="")
     p_def.add_argument("--commit", default="")
     p_def.add_argument("--json", action="store_true")
+
+    p_fail = sub.add_parser("record-failure")
+    p_fail.add_argument("task_pos", nargs="?", default="")
+    p_fail.add_argument("--task", default="")
+    p_fail.add_argument("--stage", default="gate")
+    p_fail.add_argument("--root-cause", required=True)
+    p_fail.add_argument("--note", default="")
+    p_fail.add_argument("--domain", default="")
+    p_fail.add_argument("--risk", default="")
+    p_fail.add_argument("--verdict", default="FAIL")
+    p_fail.add_argument("--findings", type=int, default=0)
+    p_fail.add_argument("--json", action="store_true")
+
+    p_hot = sub.add_parser("hotspots")
+    p_hot.add_argument("--threshold", type=int, default=2)
+    p_hot.add_argument("--task", default="")
+    p_hot.add_argument("--create-tasks", action="store_true")
+    p_hot.add_argument("--json", action="store_true")
 
     args = parser.parse_args(argv)
     budget_cfg = load_config(args.root).get("budget") or {}
@@ -1663,6 +1971,7 @@ def main(argv: list[str] | None = None) -> int:
                 args.root,
                 eff_task,
                 category=args.category,
+                root_cause=args.root_cause,
                 note=args.note,
                 severity=args.severity,
                 commit_sha=args.commit,
@@ -1672,7 +1981,51 @@ def main(argv: list[str] | None = None) -> int:
             if args.json:
                 print(json.dumps(res, ensure_ascii=False, indent=2))
             else:
-                print(f"Recorded defect for {res['task_id']} [{res['category']}]: {res['note'] or '-'}")
+                rc_tag = f" root_cause={res['root_cause']}" if res.get("root_cause") else ""
+                print(f"Recorded defect for {res['task_id']} [{res['category']}]{rc_tag}: {res['note'] or '-'}")
+            return 0
+        if args.cmd == "record-failure":
+            eff_task = (args.task or args.task_pos or "").strip()
+            if not eff_task:
+                raise ValueError("Missing required --task <ID> for record-failure")
+            res = record_failure(
+                args.root,
+                eff_task,
+                stage=args.stage,
+                root_cause=args.root_cause,
+                note=args.note,
+                domain=args.domain,
+                risk_level=args.risk,
+                verdict=args.verdict,
+                findings=args.findings,
+            )
+            if args.json:
+                print(json.dumps(res, ensure_ascii=False, indent=2))
+            else:
+                print(f"Recorded {res['event']} for {res['task_id']} [{res['root_cause']}]: {res['note'] or '-'}")
+            return 0
+        if args.cmd == "hotspots":
+            report = compute_root_cause_hotspots(
+                args.root,
+                threshold=args.threshold,
+                task_filter=args.task.strip() or None,
+            )
+            created: list[dict[str, Any]] = []
+            if args.create_tasks:
+                created = create_recurring_root_cause_tasks(
+                    args.root,
+                    threshold=args.threshold,
+                    hotspots_report=report,
+                )
+            if args.json:
+                out_payload = dict(report)
+                if args.create_tasks:
+                    out_payload["created_tasks"] = created
+                print(json.dumps(out_payload, ensure_ascii=False, indent=2))
+            else:
+                print(format_root_cause_hotspots(report))
+                if created:
+                    print(f"Created {len(created)} recurring root-cause task(s): {', '.join(t['id'] for t in created)}")
             return 0
         if args.cmd == "summary":
             report = compute_dora_summary(
