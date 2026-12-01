@@ -4,17 +4,17 @@
     "SessionStart": [
       {
         "type": "command",
-        "command": "python ../scripts/harness/hook_guard.py session-start",
+        "command": "python -c \"import pathlib,runpy,sys; p=next((d/'scripts/harness/hook_guard.py' for d in (pathlib.Path.cwd(),*pathlib.Path.cwd().parents) if (d/'scripts/harness/hook_guard.py').is_file()),None); p or sys.exit('hook_guard.py not found'); sys.argv=[str(p),'session-start']; runpy.run_path(str(p),run_name='__main__')\"",
         "timeout": 10
       }
     ],
     "PreToolUse": [
       {
-        "matcher": "run_command|edit_file|write_file|read_file|view_file|replace_file_content|multi_replace_file_content",
+        "matcher": "run_command|edit_file|write_file|write_to_file|read_file|view_file|replace_file_content|multi_replace_file_content|call_mcp_tool",
         "hooks": [
           {
             "type": "command",
-            "command": "python ../scripts/harness/hook_guard.py pre-tool",
+            "command": "python -c \"import pathlib,runpy,sys; p=next((d/'scripts/harness/hook_guard.py' for d in (pathlib.Path.cwd(),*pathlib.Path.cwd().parents) if (d/'scripts/harness/hook_guard.py').is_file()),None); p or sys.exit('hook_guard.py not found'); sys.argv=[str(p),'pre-tool']; runpy.run_path(str(p),run_name='__main__')\"",
             "timeout": 10
           }
         ]
@@ -22,11 +22,11 @@
     ],
     "PostToolUse": [
       {
-        "matcher": "edit_file|write_file|replace_file_content|multi_replace_file_content",
+        "matcher": "edit_file|write_file|write_to_file|replace_file_content|multi_replace_file_content",
         "hooks": [
           {
             "type": "command",
-            "command": "python ../scripts/harness/hook_guard.py post-tool",
+            "command": "python -c \"import pathlib,runpy,sys; p=next((d/'scripts/harness/hook_guard.py' for d in (pathlib.Path.cwd(),*pathlib.Path.cwd().parents) if (d/'scripts/harness/hook_guard.py').is_file()),None); p or sys.exit('hook_guard.py not found'); sys.argv=[str(p),'post-tool']; runpy.run_path(str(p),run_name='__main__')\"",
             "timeout": 10
           }
         ]
@@ -35,7 +35,7 @@
     "Stop": [
       {
         "type": "command",
-        "command": "python ../scripts/harness/hook_guard.py stop",
+        "command": "python -c \"import pathlib,runpy,sys; p=next((d/'scripts/harness/hook_guard.py' for d in (pathlib.Path.cwd(),*pathlib.Path.cwd().parents) if (d/'scripts/harness/hook_guard.py').is_file()),None); p or sys.exit('hook_guard.py not found'); sys.argv=[str(p),'stop']; runpy.run_path(str(p),run_name='__main__')\"",
         "timeout": 15
       }
     ]

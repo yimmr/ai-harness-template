@@ -24,6 +24,12 @@
     "target/",
     "docs/api/"
   ],
+  "tools": {
+    "allowedMcpServers": [
+      "context7",
+      "context7_context7"
+    ]
+  },
   "contractSync": [
     {
       "watchPrefix": "protocols/",

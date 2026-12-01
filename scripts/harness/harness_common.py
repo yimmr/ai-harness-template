@@ -31,8 +31,9 @@ def load_config(root: Path) -> dict[str, Any]:
             "maxRepairAttempts": 2,
         },
         "hotDocCaps": {},
-        "protectedPaths": [],
+        "protectedPaths": [".env", ".env.*", "!.env.example", "**/.ssh/**", "**/.aws/**"],
         "hugeReadGuard": [".ai/archive/", "dist/", "target/"],
+        "tools": {"allowedMcpServers": []},
         "contractSync": [],
         "profiles": {},
         "domains": {},
@@ -312,3 +313,115 @@ def run_logged_command(
         "total_lines": len(all_lines),
         "truncated": len(all_lines) > tail_lines if tail_lines > 0 else bool(all_lines),
     }
+
+
+def _compile_gitignore_glob(raw_pattern: str, *, case_insensitive: bool) -> tuple[bool, re.Pattern[str]] | None:
+    pat = str(raw_pattern or "").strip()
+    if not pat or pat.startswith("#"):
+        return None
+    negated = False
+    if pat.startswith("\\!") or pat.startswith("\\#"):
+        pat = pat[1:]
+    elif pat.startswith("!"):
+        negated = True
+        pat = pat[1:].strip()
+
+    pat = pat.replace("\\", "/")
+    if pat.endswith("/"):
+        pat = pat.rstrip("/")
+    if not pat:
+        return None
+
+    if pat.startswith("/"):
+        anchored = True
+        pat = pat.lstrip("/")
+    elif "/" in pat:
+        anchored = True
+    else:
+        anchored = False
+
+    if not pat:
+        return None
+
+    parts: list[str] = []
+    i = 0
+    n = len(pat)
+    while i < n:
+        if pat.startswith("**/", i):
+            parts.append("(?:.+/)?")
+            i += 3
+        elif pat.startswith("/**", i) and (i + 3 == n or pat[i + 3] == "/"):
+            if i + 3 == n:
+                parts.append("(?:/.*)?")
+                i += 3
+            else:
+                parts.append("/(?:.+/)?")
+                i += 4
+        elif pat[i : i + 2] == "**":
+            parts.append(".*")
+            i += 2
+        elif pat[i] == "*":
+            parts.append("[^/]*")
+            i += 1
+        elif pat[i] == "?":
+            parts.append("[^/]")
+            i += 1
+        elif pat[i] == "[":
+            j = i + 1
+            if j < n and pat[j] == "!":
+                j += 1
+            if j < n and pat[j] == "]":
+                j += 1
+            while j < n and pat[j] != "]":
+                j += 1
+            if j >= n:
+                parts.append(re.escape("["))
+                i += 1
+            else:
+                cls_body = pat[i + 1 : j]
+                if cls_body.startswith("!"):
+                    cls_body = "^" + cls_body[1:]
+                parts.append(f"[{cls_body}]")
+                i = j + 1
+        elif pat[i] == "\\" and i + 1 < n:
+            parts.append(re.escape(pat[i + 1]))
+            i += 2
+        else:
+            parts.append(re.escape(pat[i]))
+            i += 1
+
+    body = "".join(parts)
+    if body == ".*":
+        regex_str = "^.*$"
+    else:
+        tail = "" if body.endswith("(?:/.*)?") else "(?:/.*)?"
+        regex_str = f"^{body}{tail}$" if anchored else f"^(?:.+/)?{body}{tail}$"
+
+    flags = re.IGNORECASE if case_insensitive else 0
+    return negated, re.compile(regex_str, flags)
+
+
+def match_gitignore_patterns(
+    rel_path: str,
+    patterns: Sequence[str],
+    *,
+    case_insensitive: bool | None = None,
+) -> bool:
+    """Evaluate gitignore-style glob patterns (supports ! negation and **/) in order."""
+    norm = str(rel_path or "").replace("\\", "/")
+    while norm.startswith("./"):
+        norm = norm[2:]
+    norm = norm.strip("/")
+    if not norm or not patterns:
+        return False
+
+    ci = (os.name == "nt") if case_insensitive is None else case_insensitive
+    matched = False
+    for pat in patterns:
+        compiled = _compile_gitignore_glob(pat, case_insensitive=ci)
+        if compiled is None:
+            continue
+        negated, regex = compiled
+        if regex.match(norm):
+            matched = not negated
+    return matched

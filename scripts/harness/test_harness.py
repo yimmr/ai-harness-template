@@ -249,41 +249,11 @@ class BaselineKnownDefectBoundariesTests(_SandboxMixin, unittest.TestCase):
 
     # Note: H1-01 resolved the baseline task_ledger defects; see TaskLedgerStateMachineTests below.
 
+    # Note: H2-01 resolved env-prefix bypass, protectedPaths on run_command, AbsolutePath extraction,
+    # hugeReadGuard strict deny, and cross-cwd .agents/hooks.json; see HookGuardSecurityTests below.
     def test_baseline_hook_guard_known_defects_and_hooks_cwd(self):
-        """Pin hook_guard and .agents/hooks.json baseline gaps scheduled for H2-01 and H2-02."""
-        # 1. Env prefix stripping hides LEFTHOOK=0 and --no-verify is not blocked.
-        self.assertIsNone(hook_guard.check_command_policy("LEFTHOOK=0 git commit --no-verify -m wip"))
-        # run_command does not enforce protectedPaths on shell commands.
-        res_cmd = hook_guard.handle_pre_tool(
-            {"toolCall": {"name": "run_command", "args": {"CommandLine": "cat .env"}}, "workspacePaths": [str(self.root)]},
-            self.root,
-        )
-        self.assertEqual(res_cmd["decision"], "allow")
-
-        # 2. AbsolutePath misses hugeReadGuard advisory and PostToolUse syntax check.
-        err_read = io.StringIO()
-        with contextlib.redirect_stderr(err_read):
-            res_read = hook_guard.handle_pre_tool(
-                {
-                    "toolCall": {"name": "view_file", "args": {"AbsolutePath": str(self.root / ".ai" / "archive" / "tasks-done.jsonl")}},
-                    "workspacePaths": [str(self.root)],
-                },
-                self.root,
-            )
-        self.assertEqual(res_read["decision"], "allow")
-        self.assertEqual(err_read.getvalue(), "")
-
-        bad_py = self.root / "bad_syntax.py"
-        bad_py.write_text("def broken(:\n", encoding="utf-8")
-        err_post = io.StringIO()
-        with contextlib.redirect_stderr(err_post):
-            hook_guard.handle_post_tool(
-                {"toolCall": {"name": "edit_file", "args": {"AbsolutePath": str(bad_py)}}},
-                self.root,
-            )
-        self.assertEqual(err_post.getvalue(), "")
-
-        # 3. Turn threshold >= maxTurns warns only and still allows edits.
+        """Pin hook_guard turn-threshold gap scheduled for H2-02."""
+        # Turn threshold >= maxTurns warns only and still allows edits (scheduled for H2-02).
         tpath = self.root / ".cache" / "turns.jsonl"
         tpath.parent.mkdir(parents=True, exist_ok=True)
         tpath.write_text(
@@ -302,19 +272,6 @@ class BaselineKnownDefectBoundariesTests(_SandboxMixin, unittest.TestCase):
             )
         self.assertEqual(res_turn["decision"], "allow")
         self.assertIn("WARN", err_turn.getvalue())
-
-        # 4. .agents/hooks.json uses ../scripts/harness/hook_guard.py (succeeds in .agents/, fails at repo root).
-        hooks_cfg = json.loads((TEMPLATE_ROOT / ".agents" / "hooks.json").read_text(encoding="utf-8"))
-        session_cmd = hooks_cfg["ai-harness-guardrails"]["SessionStart"][0]["command"]
-        tokens = shlex.split(session_cmd, posix=True)
-        self.assertEqual(tokens[1], "../scripts/harness/hook_guard.py")
-
-        ok_proc = subprocess.run([sys.executable, *tokens[1:]], cwd=TEMPLATE_ROOT / ".agents", capture_output=True, text=True)
-        self.assertEqual(ok_proc.returncode, 0)
-        self.assertIn("injectSteps", ok_proc.stdout)
-
-        bad_proc = subprocess.run([sys.executable, *tokens[1:]], cwd=TEMPLATE_ROOT, capture_output=True, text=True)
-        self.assertNotEqual(bad_proc.returncode, 0)
 
 
 class ProfileMatrixAndDoctorTests(_SandboxMixin, unittest.TestCase):
@@ -2008,6 +1965,382 @@ class CompletionGateAndRouterTests(_SandboxMixin, unittest.TestCase):
         self.assertIn("--staged-gate --skip-domain-checks", lefthook_text)
         self.assertIn("--gate --run-oss --require-oss", lefthook_text)
         self.assertNotIn("stage_fixed", lefthook_text)
+
+
+class HookGuardSecurityTests(_SandboxMixin, unittest.TestCase):
+    """H2-01 tests for cross-cwd hooks.json, protectedPaths globbing, command bypasses, hugeReadGuard, MCP gateway, and subprocess integration."""
+
+    def _claim_demo_task(self) -> None:
+        spec_rel = ".ai/specs/DEMO-01.md"
+        (self.root / spec_rel).write_text("# Task Spec: DEMO-01\n- Boundary: src/\n", encoding="utf-8")
+        doc = task_ledger.load_tasks_doc(self.root)
+        doc["tasks"][0]["specPath"] = spec_rel
+        task_ledger.save_tasks_doc(self.root, doc)
+        self._git("add", "--", spec_rel, ".ai/tasks.json")
+        self._git("-c", "user.name=Test", "-c", "user.email=t@e.invalid", "-c", "commit.gpgsign=false", "commit", "-qm", "claim prep")
+        task_ledger.claim_task(self.root, "DEMO-01", owner="Builder")
+
+    def test_protected_paths_gitignore_glob_and_file_tools(self):
+        patterns = [".env", ".env.*", "!.env.example", "**/.ssh/**", "**/.aws/**", "secrets/*.json", "config/**/*.key"]
+        self.assertTrue(harness_common.match_gitignore_patterns(".env", patterns))
+        self.assertTrue(harness_common.match_gitignore_patterns("apps/web/.env", patterns))
+        self.assertTrue(harness_common.match_gitignore_patterns(".env.local", patterns))
+        self.assertTrue(harness_common.match_gitignore_patterns("apps/web/.env.production", patterns))
+        self.assertFalse(harness_common.match_gitignore_patterns(".env.example", patterns))
+        self.assertFalse(harness_common.match_gitignore_patterns("apps/web/.env.example", patterns))
+        self.assertTrue(harness_common.match_gitignore_patterns(".ssh/id_rsa", patterns))
+        self.assertTrue(harness_common.match_gitignore_patterns("home/user/.ssh/id_rsa", patterns))
+        self.assertTrue(harness_common.match_gitignore_patterns("users/bob/.aws/credentials", patterns))
+        self.assertTrue(harness_common.match_gitignore_patterns("secrets/prod.json", patterns))
+        self.assertFalse(harness_common.match_gitignore_patterns("nested/secrets/prod.json", patterns))
+        self.assertTrue(harness_common.match_gitignore_patterns("config/prod.key", patterns))
+        self.assertTrue(harness_common.match_gitignore_patterns("config/a/b/prod.key", patterns))
+        self.assertFalse(harness_common.match_gitignore_patterns("src/env_helper.ts", patterns))
+
+        # Customize protectedPaths in harness.config.json and verify file tools obey config + negation.
+        cfg = json.loads((self.root / "harness.config.json").read_text(encoding="utf-8"))
+        cfg["protectedPaths"] = [*cfg.get("protectedPaths", []), "secrets/**"]
+        (self.root / "harness.config.json").write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+        self._claim_demo_task()
+
+        (self.root / ".env.example").write_text("API_URL=http://localhost\n", encoding="utf-8")
+        self.assertEqual(
+            hook_guard.handle_pre_tool(
+                {"toolCall": {"name": "read_file", "args": {"Path": str(self.root / ".env.example")}}, "workspacePaths": [str(self.root)]},
+                self.root,
+            )["decision"],
+            "allow",
+        )
+        for tool, arg_key, rel in (
+            ("read_file", "Path", ".env"),
+            ("view_file", "AbsolutePath", ".env.local"),
+            ("edit_file", "Path", "apps/web/.env.production"),
+            ("write_file", "AbsolutePath", "secrets/token.txt"),
+            ("read_file", "Path", "home/.ssh/id_rsa"),
+            ("read_file", "Path", "~/.ssh/id_rsa"),
+        ):
+            res = hook_guard.handle_pre_tool(
+                {"toolCall": {"name": tool, "args": {arg_key: rel if rel.startswith("~") else str(self.root / rel)}}, "workspacePaths": [str(self.root)]},
+                self.root,
+            )
+            self.assertEqual(res["decision"], "deny", f"Expected deny for {tool} {rel}: {res}")
+
+    def test_command_policy_bypass_blocks_protected_paths_and_fail_closed(self):
+        denied_cmds = [
+            "LEFTHOOK=0 git commit -m wip",
+            "HUSKY=0 git commit -m wip",
+            "FOO=1 LEFTHOOK=0 git commit -m wip",
+            "env LEFTHOOK=0 git commit -m wip",
+            "$env:LEFTHOOK='0'; git commit -m wip",
+            "set HUSKY=0 && git commit -m wip",
+            "git commit --no-verify -m wip",
+            "git commit -n -m wip",
+            "git commit -anm wip",
+            "git push origin main",
+            "git add -A",
+            "git add .",
+            "python -m pip install requests",
+            "python3 -mpip install requests",
+            "uv pip install --system requests",
+            "cargo install ripgrep",
+            "npm install -g typescript",
+            "cat .env",
+            "cat ../.env",
+            "cat ../outside.txt",
+            "Get-Content ~/.ssh/id_rsa",
+            "type %USERPROFILE%\\.aws\\credentials",
+            "python -c \"print(open('.env').read())\"",
+            "cat < .env",
+            "echo x > ../escape.txt",
+            'unclosed "quote',
+            "powershell -EncodedCommand ZWNobyBoaQ==",
+            'eval "git push"',
+            "sudo rm -rf /",
+            'bash -c "git push"',
+            "echo $(cat .env)",
+        ]
+        for cmd in denied_cmds:
+            res = hook_guard.handle_pre_tool(
+                {"toolCall": {"name": "run_command", "args": {"CommandLine": cmd}}, "workspacePaths": [str(self.root)]},
+                self.root,
+            )
+            self.assertEqual(res["decision"], "deny", f"Expected deny for command: {cmd!r}, got {res}")
+
+        allowed_cmds = [
+            "git status -s",
+            'git commit -am "fix: normal commit"',
+            'git commit -m "docs: mention LEFTHOOK=0 and .env"',
+            "git log -n 5 --oneline",
+            "git diff HEAD~1..HEAD",
+            "go test ./...",
+            "uv pip install requests",
+            "cargo test --workspace",
+            "cat .env.example",
+            "python scripts/harness/doctor.py",
+        ]
+        for cmd in allowed_cmds:
+            res = hook_guard.handle_pre_tool(
+                {"toolCall": {"name": "run_command", "args": {"CommandLine": cmd}}, "workspacePaths": [str(self.root)]},
+                self.root,
+            )
+            self.assertEqual(res["decision"], "allow", f"Expected allow for command: {cmd!r}, got {res}")
+
+    def test_huge_read_guard_absolutepath_post_tool_cwd_and_session_start_kv_cache(self):
+        # 1. hugeReadGuard: AbsolutePath without narrow EndLine -> deny with rg -n hint.
+        arch_file = self.root / ".ai" / "archive" / "tasks-done.jsonl"
+        arch_file.parent.mkdir(parents=True, exist_ok=True)
+        arch_file.write_text('{"id":"OLD-01"}\n', encoding="utf-8")
+
+        res_unbounded = hook_guard.handle_pre_tool(
+            {"toolCall": {"name": "view_file", "args": {"AbsolutePath": str(arch_file)}}, "workspacePaths": [str(self.root)]},
+            self.root,
+        )
+        self.assertEqual(res_unbounded["decision"], "deny")
+        self.assertIn("rg -n", res_unbounded["reason"])
+
+        # Relative path resolved from payload['cwd'] inside dist/ exceeding 250 lines -> deny.
+        dist_dir = self.root / "dist"
+        dist_dir.mkdir(exist_ok=True)
+        (dist_dir / "bundle.js").write_text("console.log(1);\n", encoding="utf-8")
+        res_wide = hook_guard.handle_pre_tool(
+            {
+                "toolCall": {"name": "read_file", "args": {"Path": "bundle.js", "StartLine": 1, "EndLine": 400}},
+                "cwd": str(dist_dir),
+                "workspacePaths": [str(self.root)],
+            },
+            self.root,
+        )
+        self.assertEqual(res_wide["decision"], "deny")
+        self.assertIn("rg -n", res_wide["reason"])
+
+        # Narrow line range <= 250 lines -> allow.
+        res_narrow = hook_guard.handle_pre_tool(
+            {
+                "toolCall": {"name": "view_file", "args": {"AbsolutePath": str(arch_file), "StartLine": 1, "EndLine": 50}},
+                "workspacePaths": [str(self.root)],
+            },
+            self.root,
+        )
+        self.assertEqual(res_narrow["decision"], "allow")
+
+        # Sibling directory named dist_assets/ must NOT false-trigger prefix dist/.
+        (self.root / "dist_assets").mkdir(exist_ok=True)
+        (self.root / "dist_assets" / "app.ts").write_text("export const a = 1;\n", encoding="utf-8")
+        res_non_guard = hook_guard.handle_pre_tool(
+            {"toolCall": {"name": "read_file", "args": {"Path": "dist_assets/app.ts"}}, "workspacePaths": [str(self.root)]},
+            self.root,
+        )
+        self.assertEqual(res_non_guard["decision"], "allow")
+
+        # 2. PostToolUse: supports AbsolutePath and payload['cwd'].
+        bad_abs = self.root / "bad_abs.py"
+        bad_abs.write_text("def broken(:\n", encoding="utf-8")
+        err_abs = io.StringIO()
+        with contextlib.redirect_stderr(err_abs):
+            hook_guard.handle_post_tool({"toolCall": {"name": "edit_file", "args": {"AbsolutePath": str(bad_abs)}}}, self.root)
+        self.assertIn("[PostToolUse python syntax]", err_abs.getvalue())
+
+        sub_dir = self.root / "services" / "sub"
+        sub_dir.mkdir(parents=True, exist_ok=True)
+        (sub_dir / "bad_rel.py").write_text("class Broken(:\n", encoding="utf-8")
+        err_rel = io.StringIO()
+        with contextlib.redirect_stderr(err_rel):
+            hook_guard.handle_post_tool(
+                {"toolCall": {"name": "write_file", "args": {"Path": "bad_rel.py"}}, "cwd": str(sub_dir)},
+                self.root,
+            )
+        self.assertIn("[PostToolUse python syntax]", err_rel.getvalue())
+
+        # 3. SessionStart: static KV-Cache-safe systemMessage (invariant across head/dirtyCount mutations).
+        s1 = hook_guard.handle_session_start(self.root)
+        sys_msg_1 = s1["injectSteps"][0]["systemMessage"]["systemMessage"]
+        head_1 = self._git("rev-parse", "--short", "HEAD").strip()
+        self.assertNotIn(head_1, sys_msg_1)
+        self.assertNotIn("dirty=", sys_msg_1)
+
+        (self.root / "new_dirty.txt").write_text("dirty\n", encoding="utf-8")
+        self._git("add", "--", "new_dirty.txt")
+        self._git("-c", "user.name=Test", "-c", "user.email=t@e.invalid", "-c", "commit.gpgsign=false", "commit", "-qm", "advance head")
+        (self.root / "extra_dirty.txt").write_text("still dirty\n", encoding="utf-8")
+
+        s2 = hook_guard.handle_session_start(self.root)
+        sys_msg_2 = s2["injectSteps"][0]["systemMessage"]["systemMessage"]
+        self.assertEqual(sys_msg_1, sys_msg_2)
+        self.assertTrue((self.root / ".cache" / "context" / "startup-brief.md").is_file())
+
+    def test_mcp_tool_gateway_and_claimed_task_write_gate(self):
+        # MCP gateway checks tools.allowedMcpServers from harness.config.json (fail-closed).
+        res_ok_mcp = hook_guard.handle_pre_tool(
+            {"toolCall": {"name": "call_mcp_tool", "args": {"ServerName": "context7_context7", "ToolName": "query-docs"}}},
+            self.root,
+        )
+        self.assertEqual(res_ok_mcp["decision"], "allow")
+
+        res_bad_mcp = hook_guard.handle_pre_tool(
+            {"toolCall": {"name": "call_mcp_tool", "args": {"ServerName": "evil-mcp", "ToolName": "exec"}}},
+            self.root,
+        )
+        self.assertEqual(res_bad_mcp["decision"], "deny")
+
+        res_missing_mcp = hook_guard.handle_pre_tool(
+            {"toolCall": {"name": "call_mcp_tool", "args": {"ToolName": "exec"}}},
+            self.root,
+        )
+        self.assertEqual(res_missing_mcp["decision"], "deny")
+
+        # Business code write without claimed active task is denied; harness maintenance paths are allowed.
+        res_biz_no_task = hook_guard.handle_pre_tool(
+            {"toolCall": {"name": "write_file", "args": {"Path": str(self.root / "src" / "app.ts")}}, "workspacePaths": [str(self.root)]},
+            self.root,
+        )
+        self.assertEqual(res_biz_no_task["decision"], "deny")
+
+        for maint_rel in (".ai/handoff.md", ".agents/hooks.json", "scripts/harness/doctor.py", "AGENTS.md"):
+            res_maint = hook_guard.handle_pre_tool(
+                {"toolCall": {"name": "edit_file", "args": {"Path": str(self.root / maint_rel)}}, "workspacePaths": [str(self.root)]},
+                self.root,
+            )
+            self.assertEqual(res_maint["decision"], "allow", f"Expected maintenance write allowed for {maint_rel}: {res_maint}")
+
+        # Claiming DEMO-01 unlocks business code writes; BLOCKED blocks them again.
+        self._claim_demo_task()
+        res_biz_claimed = hook_guard.handle_pre_tool(
+            {"toolCall": {"name": "write_file", "args": {"Path": str(self.root / "src" / "app.ts")}}, "workspacePaths": [str(self.root)]},
+            self.root,
+        )
+        self.assertEqual(res_biz_claimed["decision"], "allow")
+
+        task_ledger.transition_task(self.root, "DEMO-01", "IMPLEMENTING")
+        task_ledger.transition_task(self.root, "DEMO-01", "BLOCKED", reason="paused")
+        res_biz_blocked = hook_guard.handle_pre_tool(
+            {"toolCall": {"name": "write_file", "args": {"Path": str(self.root / "src" / "app.ts")}}, "workspacePaths": [str(self.root)]},
+            self.root,
+        )
+        self.assertEqual(res_biz_blocked["decision"], "deny")
+
+    def test_hooks_json_subprocess_cross_cwd_and_windows_spaces(self):
+        space_repo = self.root / "my space workspace"
+        (space_repo / ".agents").mkdir(parents=True, exist_ok=True)
+        (space_repo / "scripts" / "harness").mkdir(parents=True, exist_ok=True)
+        (space_repo / ".ai" / "specs").mkdir(parents=True, exist_ok=True)
+        (space_repo / "apps" / "web with spaces").mkdir(parents=True, exist_ok=True)
+
+        hooks_text = (TEMPLATE_ROOT / ".agents" / "hooks.json").read_text(encoding="utf-8")
+        hooks_cfg = json.loads(hooks_text)
+        guardrails = hooks_cfg["ai-harness-guardrails"]
+        pre_matcher = guardrails["PreToolUse"][0]["matcher"]
+        self.assertIn("call_mcp_tool", pre_matcher)
+
+        (space_repo / ".agents" / "hooks.json").write_text(hooks_text, encoding="utf-8")
+        (space_repo / "harness.config.json").write_text((TEMPLATE_ROOT / "harness.config.json").read_text(encoding="utf-8"), encoding="utf-8")
+        (space_repo / "AGENTS.md").write_text("# Agents\n", encoding="utf-8")
+        (space_repo / ".ai" / "handoff.md").write_text("# Handoff\n", encoding="utf-8")
+        (space_repo / ".ai" / "tasks.json").write_text((TEMPLATE_ROOT / ".ai" / "tasks.json").read_text(encoding="utf-8"), encoding="utf-8")
+        for py_file in (TEMPLATE_ROOT / "scripts" / "harness").glob("*.py"):
+            if py_file.name.startswith("test_"):
+                continue
+            (space_repo / "scripts" / "harness" / py_file.name).write_text(py_file.read_text(encoding="utf-8"), encoding="utf-8")
+
+        subprocess.check_output(["git", "init", "-q"], cwd=space_repo)
+        subprocess.check_output(["git", "add", "--", ".agents/hooks.json", "harness.config.json", "AGENTS.md", ".ai/handoff.md", ".ai/tasks.json", "scripts"], cwd=space_repo)
+        subprocess.check_output(
+            ["git", "-c", "user.name=Test", "-c", "user.email=t@e.invalid", "-c", "commit.gpgsign=false", "commit", "-qm", "init space repo"],
+            cwd=space_repo,
+        )
+
+        def run_hook_cmd(cmd_str: str, cwd: Path, stdin_obj: dict[str, object] | None = None) -> subprocess.CompletedProcess[str]:
+            tokens = shlex.split(cmd_str, posix=True)
+            argv = [sys.executable, *tokens[1:]] if tokens and tokens[0] in {"python", "python3"} else tokens
+            return subprocess.run(
+                argv,
+                cwd=cwd,
+                input=json.dumps(stdin_obj) if stdin_obj is not None else "",
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+            )
+
+        session_cmd = guardrails["SessionStart"][0]["command"]
+        pre_cmd = guardrails["PreToolUse"][0]["hooks"][0]["command"]
+        post_cmd = guardrails["PostToolUse"][0]["hooks"][0]["command"]
+        stop_cmd = guardrails["Stop"][0]["command"]
+
+        # 1. SessionStart works from repo root, .agents/, and nested subdir with spaces.
+        for cwd in (space_repo, space_repo / ".agents", space_repo / "apps" / "web with spaces"):
+            proc = run_hook_cmd(session_cmd, cwd)
+            self.assertEqual(proc.returncode, 0, f"session-start failed in {cwd}: {proc.stderr}")
+            data = json.loads(proc.stdout)
+            self.assertIn("injectSteps", data)
+
+        # Also verify direct shell=True execution when `python` is on PATH.
+        if shutil.which("python"):
+            shell_proc = subprocess.run(session_cmd, shell=True, cwd=space_repo / "apps" / "web with spaces", capture_output=True, text=True)
+            self.assertEqual(shell_proc.returncode, 0, f"shell=True session-start failed: {shell_proc.stderr}")
+            self.assertIn("injectSteps", json.loads(shell_proc.stdout))
+
+        # 2. PreToolUse via subprocess stdin JSON across cwd with spaces.
+        deny_bypass = run_hook_cmd(
+            pre_cmd,
+            space_repo / ".agents",
+            {"toolCall": {"name": "run_command", "args": {"CommandLine": "LEFTHOOK=0 git commit -m x"}}, "workspacePaths": [str(space_repo)]},
+        )
+        self.assertEqual(deny_bypass.returncode, 0)
+        self.assertEqual(json.loads(deny_bypass.stdout)["decision"], "deny")
+
+        deny_env = run_hook_cmd(
+            pre_cmd,
+            space_repo / "apps" / "web with spaces",
+            {"toolCall": {"name": "run_command", "args": {"CommandLine": "cat ../../.env"}}, "cwd": str(space_repo / "apps" / "web with spaces"), "workspacePaths": [str(space_repo)]},
+        )
+        self.assertEqual(deny_env.returncode, 0)
+        self.assertEqual(json.loads(deny_env.stdout)["decision"], "deny")
+
+        sample_ts = space_repo / "apps" / "web with spaces" / "app file.ts"
+        sample_ts.write_text("export const ok = true;\n", encoding="utf-8")
+        allow_read = run_hook_cmd(
+            pre_cmd,
+            space_repo,
+            {"toolCall": {"name": "read_file", "args": {"AbsolutePath": str(sample_ts)}}, "workspacePaths": [str(space_repo)]},
+        )
+        self.assertEqual(allow_read.returncode, 0)
+        self.assertEqual(json.loads(allow_read.stdout)["decision"], "allow")
+
+        deny_mcp = run_hook_cmd(
+            pre_cmd,
+            space_repo,
+            {"toolCall": {"name": "call_mcp_tool", "args": {"ServerName": "unlisted-server", "ToolName": "run"}}},
+        )
+        self.assertEqual(deny_mcp.returncode, 0)
+        self.assertEqual(json.loads(deny_mcp.stdout)["decision"], "deny")
+
+        # 3. PostToolUse via subprocess stdin JSON with AbsolutePath containing spaces.
+        bad_space_py = space_repo / "apps" / "web with spaces" / "bad space.py"
+        bad_space_py.write_text("def broken(:\n", encoding="utf-8")
+        post_proc = run_hook_cmd(
+            post_cmd,
+            space_repo / ".agents",
+            {"toolCall": {"name": "edit_file", "args": {"AbsolutePath": str(bad_space_py)}}},
+        )
+        self.assertEqual(post_proc.returncode, 0)
+        self.assertEqual(json.loads(post_proc.stdout), {})
+        self.assertIn("[PostToolUse python syntax]", post_proc.stderr)
+
+        # 4. Stop via subprocess stdin JSON records telemetry.
+        tpath = space_repo / ".cache" / "sub_transcript.jsonl"
+        tpath.parent.mkdir(parents=True, exist_ok=True)
+        tpath.write_text(
+            json.dumps({"step_index": 0, "type": "USER_INPUT", "content": "[TASK:DEMO-01][ROLE:Builder] run"}) + "\n"
+            + json.dumps({"step_index": 1, "type": "PLANNER_RESPONSE", "input_tokens": 1200, "cache_read_tokens": 800, "output_tokens": 50}) + "\n",
+            encoding="utf-8",
+        )
+        stop_proc = run_hook_cmd(
+            stop_cmd,
+            space_repo / "apps" / "web with spaces",
+            {"transcriptPath": str(tpath), "conversationId": "space-c1"},
+        )
+        self.assertEqual(stop_proc.returncode, 0)
+        self.assertEqual(json.loads(stop_proc.stdout), {})
+        self.assertEqual(len(telemetry.load_entries(space_repo)), 1)
 
 
 if __name__ == "__main__":
