@@ -535,20 +535,31 @@ def validate_review_report(root: Path, report: Any) -> list[str]:
     if not isinstance(report, dict):
         return errors
     errors.extend(find_secret_leaks(report))
+    verdict = report.get("verdict")
     findings = report.get("findings")
-    if isinstance(findings, list) and report.get("verdict") == "PASS":
+    if isinstance(findings, list) and verdict == "PASS":
         unresolved = _unresolved_high_findings(findings)
         if unresolved:
             errors.append(f"review verdict 'PASS' forbidden with {len(unresolved)} unresolved CRITICAL/HIGH finding(s)")
+    checked = report.get("checked_areas")
+    if verdict == "PASS" and isinstance(checked, list) and len(checked) == 0:
+        errors.append("review verdict 'PASS' requires at least one entry in checked_areas")
+    items = report.get("items")
+    if verdict == "PASS" and isinstance(items, list):
+        for idx, it in enumerate(items):
+            if not isinstance(it, dict):
+                continue
+            it_st = it.get("status")
+            if it_st in {"FAIL", "BLOCKED"} or (bool(it.get("required", True)) and it_st == "SKIPPED"):
+                errors.append(f"$.items[{idx}]: review verdict 'PASS' contradicts item '{it.get('name')}' status '{it_st}'")
     if "status" in report:
-        verdict = report.get("verdict")
         st = report.get("status")
         if verdict == "PASS" and st != "PASS":
             errors.append(f"review status '{st}' contradicts verdict 'PASS'")
         elif verdict == "FAIL" and st != "FAIL":
             errors.append(f"review status '{st}' contradicts verdict 'FAIL'")
-        elif verdict in {"NEEDS_HUMAN", "BLOCKED"} and st == "PASS":
-            errors.append(f"review status 'PASS' contradicts verdict '{verdict}'")
+        elif verdict in {"NEEDS_HUMAN", "BLOCKED"} and st not in {"BLOCKED", "FAIL"}:
+            errors.append(f"review status '{st}' contradicts verdict '{verdict}'")
     return errors
 
 
@@ -860,6 +871,68 @@ def record_review_evidence(
     return write_evidence(root, task_id, "review", payload)
 
 
+def ingest_review_report(
+    root: Path,
+    task_id: str,
+    report: dict[str, Any] | Path,
+    *,
+    expected_spec_hash: str | None = None,
+    verify_worktree: bool = True,
+    reject_non_reviewer_role: bool = True,
+) -> Path:
+    """Strictly validate a Reviewer report (file or dict) and persist normalized review.json."""
+    tid = _validate_task_id(task_id)
+    if isinstance(report, Path):
+        if not report.is_file():
+            raise EvidenceError(f"Review report file not found: {report}")
+        try:
+            raw = json.loads(report.read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError) as exc:
+            raise EvidenceError(f"Invalid JSON in review report '{report}': {exc}") from exc
+    else:
+        raw = report
+
+    if not isinstance(raw, dict):
+        raise EvidenceError("Review report must be a JSON object")
+
+    errors = validate_review_report(root, raw)
+    if errors:
+        raise EvidenceError(f"Invalid review report: {'; '.join(errors)}")
+    if raw.get("task_id") != tid:
+        raise EvidenceError(f"Review report task_id mismatch: expected {tid!r}, got {raw.get('task_id')!r}")
+
+    role = str(raw.get("reviewer_role") or "Reviewer").strip()
+    if reject_non_reviewer_role and "reviewer" not in role.lower():
+        raise EvidenceError(f"Role isolation violation: reviewer_role must be Reviewer, got {role!r}")
+
+    if expected_spec_hash is not None and raw.get("spec_hash") != expected_spec_hash:
+        raise EvidenceError(
+            f"Stale review report spec_hash: {raw.get('spec_hash')} != {expected_spec_hash}"
+        )
+
+    if verify_worktree:
+        current_tree = compute_worktree_tree_hash(root)
+        if raw.get("worktree_tree_hash") != current_tree:
+            raise EvidenceError(
+                f"Stale review report worktree_tree_hash: {raw.get('worktree_tree_hash')} != current {current_tree}"
+            )
+
+    return record_review_evidence(
+        root,
+        tid,
+        spec_hash=str(raw["spec_hash"]),
+        worktree_tree_hash=str(raw["worktree_tree_hash"]),
+        verdict=str(raw["verdict"]),
+        findings=list(raw["findings"]),
+        checked_areas=list(raw["checked_areas"]),
+        unchecked_areas=list(raw["unchecked_areas"]),
+        reviewer_role=role or "Reviewer",
+        required=bool(raw.get("required", True)),
+        summary=str(raw.get("summary") or ""),
+        items=list(raw.get("items") or ()),
+    )
+
+
 def record_approval_evidence(
     root: Path,
     task_id: str,
@@ -1055,6 +1128,9 @@ def verify_evidence_file(
     expected_kind: str | None = None,
     review_report_only: bool = False,
     verify_worktree: bool = False,
+    expected_task_id: str | None = None,
+    expected_spec_hash: str | None = None,
+    expected_tree_hash: str | None = None,
 ) -> dict[str, Any]:
     """Validate an arbitrary evidence or review-report JSON file and return structured diagnostics."""
     errors: list[str] = []
@@ -1075,6 +1151,16 @@ def verify_evidence_file(
                 errors.extend(validate_evidence_payload(root, data, expected_kind=expected_kind))
         except EvidenceError as exc:
             errors.append(str(exc))
+
+    if not errors and isinstance(data, dict):
+        if expected_task_id is not None and data.get("task_id") != expected_task_id:
+            errors.append(f"task_id mismatch: expected {expected_task_id!r}, got {data.get('task_id')!r}")
+        if expected_spec_hash is not None and data.get("spec_hash") != expected_spec_hash:
+            errors.append(f"spec_hash mismatch: expected {expected_spec_hash}, got {data.get('spec_hash')}")
+        if expected_tree_hash is not None and data.get("worktree_tree_hash") != expected_tree_hash:
+            errors.append(
+                f"worktree_tree_hash mismatch: expected {expected_tree_hash}, got {data.get('worktree_tree_hash')}"
+            )
 
     if not errors and verify_worktree and isinstance(data, dict):
         try:
@@ -1123,7 +1209,18 @@ def main(argv: list[str] | None = None) -> int:
     p_val.add_argument("--kind", choices=EVIDENCE_KINDS, default=None)
     p_val.add_argument("--review-report", action="store_true")
     p_val.add_argument("--verify-worktree", action="store_true")
+    p_val.add_argument("--task", default=None)
+    p_val.add_argument("--spec-hash", default=None)
+    p_val.add_argument("--tree-hash", default=None)
     p_val.add_argument("--json", action="store_true")
+
+    p_ing = sub.add_parser("ingest-review", help="Validate a Reviewer JSON report and write normalized review.json")
+    p_ing.add_argument("task_id")
+    p_ing.add_argument("file_path", type=Path)
+    p_ing.add_argument("--root", type=Path, default=DEFAULT_ROOT)
+    p_ing.add_argument("--spec-hash", default=None)
+    p_ing.add_argument("--no-verify-worktree", action="store_true")
+    p_ing.add_argument("--json", action="store_true")
 
     p_trace = sub.add_parser("trace", help="Verify final.json and reversely trace all upstream evidence")
     p_trace.add_argument("task_id")
@@ -1160,6 +1257,9 @@ def main(argv: list[str] | None = None) -> int:
                 expected_kind=args.kind,
                 review_report_only=args.review_report,
                 verify_worktree=args.verify_worktree,
+                expected_task_id=args.task,
+                expected_spec_hash=args.spec_hash,
+                expected_tree_hash=args.tree_hash,
             )
             if args.json:
                 print(json.dumps(rep, ensure_ascii=False, indent=2))
@@ -1168,6 +1268,20 @@ def main(argv: list[str] | None = None) -> int:
                 for err in rep["errors"]:
                     print(f"  [ERROR] {err}", file=sys.stderr)
             return 0 if rep["ok"] else 1
+
+        if args.cmd == "ingest-review":
+            dest = ingest_review_report(
+                args.root,
+                args.task_id,
+                args.file_path,
+                expected_spec_hash=args.spec_hash,
+                verify_worktree=not args.no_verify_worktree,
+            )
+            if args.json:
+                print(json.dumps({"ok": True, "path": dest.as_posix()}, ensure_ascii=False, indent=2))
+            else:
+                print(f"Ingested review -> {dest}")
+            return 0
 
         if args.cmd == "trace":
             traced = trace_final_evidence(args.root, args.task_id, verify_commit_tree=not args.no_commit_check)

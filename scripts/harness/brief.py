@@ -16,6 +16,8 @@ SCRIPTS_DIR = Path(__file__).resolve().parent
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
+import bench_gate  # noqa: E402
+import evidence  # noqa: E402
 import task_ledger  # noqa: E402
 import telemetry  # noqa: E402
 import verify_router  # noqa: E402
@@ -843,7 +845,299 @@ def build_task_brief(root: Path, task_id: str) -> dict[str, Any] | None:
     }
 
 
-def build_review_packet(root: Path, *, base_ref: str | None = None, max_diff_bytes: int = 24_000) -> str:
+_LOCKFILE_NAMES = frozenset({
+    "pnpm-lock.yaml",
+    "package-lock.json",
+    "yarn.lock",
+    "cargo.lock",
+    "uv.lock",
+    "poetry.lock",
+    "go.sum",
+    "pipfile.lock",
+    "composer.lock",
+    "gemfile.lock",
+})
+_SNAPSHOT_SUFFIXES = (".snap", ".snap.json", ".min.js", ".min.css", ".map", ".svg")
+_GENERATED_DIFF_PREFIXES = (
+    "packages/protocol/",
+    "services/gateway/gen/",
+    "services/model-adapters/gen/",
+    "crates/protocol/",
+)
+_SECURITY_CONTRACT_PREFIXES = (
+    ".agents/",
+    ".semgrep/",
+    "scripts/harness/",
+    "evals/",
+    "protocols/",
+    "db/migrations/",
+)
+_SECURITY_CONTRACT_EXACT = frozenset({"deny.toml", "harness.config.json", ".env.example", "buf.yaml"})
+_PROD_PREFIXES = (
+    ".ai/specs/",
+    "docs/adr/",
+    "src/",
+    "apps/",
+    "packages/",
+    "crates/",
+    "src-tauri/",
+    "services/",
+    "cmd/",
+    "internal/",
+)
+_PROD_CODE_SUFFIXES = frozenset({".py", ".ts", ".tsx", ".js", ".jsx", ".rs", ".go", ".c", ".cpp", ".h", ".hpp"})
+
+_ADVERSARIAL_DOMAIN_CHECKS: dict[str, tuple[str, ...]] = {
+    "rust": (
+        "Rust/Realtime: confirm audio/video callbacks remain lock-free with zero heap allocation and no synchronous log flush or network I/O.",
+        "Rust/Credentials: confirm sensitive credentials use the OS credential store (no plaintext disk writes), IPC is strongly typed, and cargo-deny licenses pass.",
+    ),
+    "frontend": (
+        "Frontend/Boundary: confirm UI layer does NOT directly access native devices, raw filesystem (`fs`), or unwrapped model services (typed Bridge only).",
+        "Frontend/Validation: confirm form validation, error handling, and Playwright/E2E coverage pass with zero `console.error`/`pageerror`.",
+    ),
+    "persistence": (
+        "Persistence/SQLite: confirm historical migrations remain immutable (append-only higher versions), `PRAGMA integrity_check` / `foreign_key_check` pass, and WAL safety holds.",
+    ),
+    "contracts": (
+        "Contracts/Schema-First: confirm wire/version compatibility (`buf lint` / `buf breaking`) holds and generated bindings match `.proto` with zero manual edits.",
+    ),
+    "python": (
+        "Python/Services: confirm boundary isolation, negative/error path tests, stdlib-only harness rules, and zero secrets/PII in logs or telemetry.",
+    ),
+    "go": (
+        "Go/Gateway: confirm explicit error wrapping, context cancellation propagation, and `go vet` / `go test` assertions remain intact.",
+    ),
+}
+
+
+def _resolve_review_task(root: Path, task_id: str | None) -> dict[str, Any] | None:
+    tasks_file = root / task_ledger.TASKS_REL
+    if task_id is not None:
+        tid = _validate_task_id(task_id)
+        doc = task_ledger.load_tasks_doc(root)
+        task = next((t for t in doc["tasks"] if str(t.get("id")).lower() == tid.lower()), None)
+        if not task:
+            raise BriefError(f"Task '{tid}' not found in .ai/tasks.json")
+        return task
+
+    if not tasks_file.is_file():
+        return None
+    try:
+        doc = task_ledger.load_tasks_doc(root)
+    except (OSError, ValueError):
+        return None
+    tasks = doc.get("tasks") or []
+    active = telemetry.read_active_task(root)
+    if active and active.get("task_id"):
+        aid = str(active["task_id"]).lower()
+        found = next((t for t in tasks if str(t.get("id")).lower() == aid), None)
+        if found:
+            return found
+    active_states = {"CLAIMED", "IMPLEMENTING", "VERIFYING", "REVIEWING", "WAITING_HUMAN", "IN_PROGRESS", "WIP"}
+    candidates = [t for t in tasks if str(t.get("status") or "") in active_states]
+    return candidates[0] if len(candidates) == 1 else None
+
+
+def _load_task_evidence_json(root: Path, task_id: str, kind: str) -> dict[str, Any] | None:
+    try:
+        path = evidence.evidence_path(root, task_id, kind)
+    except evidence.EvidenceError:
+        return None
+    if not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _summarize_bench_status(root: Path, eval_data: dict[str, Any] | None) -> str:
+    cfg = load_config(root)
+    media_cfg = (cfg.get("profiles") or {}).get("mediaRealtime") or {}
+    enabled = bool(media_cfg.get("enabled", False))
+    eval_items = (eval_data or {}).get("items") or []
+    bench_item = next(
+        (it for it in eval_items if isinstance(it, dict) and it.get("name") == "profile:mediaRealtime"),
+        None,
+    )
+    if not enabled:
+        if bench_item:
+            return f"{bench_item.get('status')} ({bench_item.get('summary', 'disabled')})"
+        return "NOT_APPLICABLE (profiles.mediaRealtime.enabled=false)"
+    try:
+        rep = bench_gate.evaluate_bench_gate(root=root, gate=True)
+    except (OSError, ValueError) as exc:
+        return f"FAIL (bench_gate error: {exc})"
+    failed_m = [m.get("metric") for m in (rep.get("metrics") or []) if isinstance(m, dict) and m.get("status") == "FAIL"]
+    base_s = f"status={rep.get('status')} | passed={rep.get('passed')}"
+    if failed_m:
+        base_s += f" | failedMetrics={', '.join(str(x) for x in failed_m)}"
+    elif rep.get("issues"):
+        base_s += f" | issues={len(rep['issues'])}"
+    return base_s
+
+
+def _build_adversarial_checklist(
+    domains: Sequence[str],
+    *,
+    risk_level: str,
+    gate_report: dict[str, Any],
+    gate_data: dict[str, Any] | None,
+) -> list[str]:
+    checklist = [
+        "Spec & Negative Acceptance: verify changes stay within Spec boundaries (`改什么`/`不改什么`) and satisfy all `What Must NOT Happen` clauses. Skip code style nitpicking.",
+        "Anti-Cheat & Security: verify no deleted tests, added skips/suppressions, secrets, credentials, or unredacted PII exist.",
+    ]
+    seen_domains: set[str] = set()
+    for dom in domains:
+        d = str(dom).strip().lower()
+        if not d or d in seen_domains:
+            continue
+        seen_domains.add(d)
+        checklist.extend(_ADVERSARIAL_DOMAIN_CHECKS.get(d, ()))
+
+    if risk_level == "L3" or gate_report.get("humanGatesRequired") or (gate_data or {}).get("human_gates_required"):
+        checklist.append(
+            "L3/Human-Gate: confirm independent Verifier gate and runtime evals pass, and flag any human confirmation items."
+        )
+
+    seen_warnings: set[str] = set()
+    for warn in [*(gate_report.get("warnings") or []), *((gate_data or {}).get("warnings") or [])]:
+        w_str = str(warn).strip()
+        if "assertion-net-decrease" in w_str and w_str not in seen_warnings:
+            seen_warnings.add(w_str)
+            checklist.append(f"Assertion Net-Decrease Warning (verify semantic equivalence): {w_str}")
+    return checklist
+
+
+def _extract_diff_file_path(chunk: str) -> str:
+    lines = chunk.splitlines()
+    for line in lines:
+        if line.startswith("+++ "):
+            raw = line[4:].strip().strip('"')
+            if raw != "/dev/null":
+                return raw[2:] if raw.startswith("b/") else raw
+    for line in lines:
+        if line.startswith("--- "):
+            raw = line[4:].strip().strip('"')
+            if raw != "/dev/null":
+                return raw[2:] if raw.startswith("a/") else raw
+    first = lines[0] if lines else ""
+    m = re.match(r'^diff --git (?:"a/(.+?)"|a/(\S+)) (?:"b/(.+?)"|b/(\S+))$', first)
+    if m:
+        return next((g for g in m.groups() if g), "unknown")
+    return "unknown"
+
+
+def _classify_diff_file(rel_path: str) -> tuple[int, str, bool]:
+    norm = rel_path.replace("\\", "/").lstrip("./")
+    low = norm.lower()
+    name = Path(low).name
+    if name in _LOCKFILE_NAMES:
+        return (3, "lockfile", True)
+    if low.endswith(_SNAPSHOT_SUFFIXES) or low.startswith(_GENERATED_DIFF_PREFIXES):
+        return (3, "snapshot/generated", True)
+    if low.startswith(_SECURITY_CONTRACT_PREFIXES) or low in _SECURITY_CONTRACT_EXACT or _is_schema_file(norm):
+        return (0, "security/contract", False)
+    if not verify_router.is_test_path(norm) and (
+        low.startswith(_PROD_PREFIXES) or Path(low).suffix in _PROD_CODE_SUFFIXES
+    ):
+        return (1, "prod/spec", False)
+    return (2, "tests/docs", False)
+
+
+def _count_diff_changes(chunk: str) -> tuple[int, int]:
+    added = 0
+    removed = 0
+    for line in chunk.splitlines():
+        if line.startswith(("+++ ", "--- ", "@@ ", "diff --git ")):
+            continue
+        if line.startswith("+"):
+            added += 1
+        elif line.startswith("-"):
+            removed += 1
+    return added, removed
+
+
+def _prioritize_and_bound_diff(diff_out: str, *, max_diff_bytes: int) -> tuple[str, list[str]]:
+    raw = diff_out.strip()
+    if not raw:
+        return "(empty)", []
+
+    chunks: list[str] = []
+    cur: list[str] = []
+    for line in diff_out.splitlines(keepends=True):
+        if line.startswith("diff --git ") and cur:
+            chunks.append("".join(cur).rstrip("\n"))
+            cur = [line]
+        else:
+            cur.append(line)
+    if cur:
+        chunks.append("".join(cur).rstrip("\n"))
+
+    if not chunks or not chunks[0].startswith("diff --git "):
+        raw_bytes = raw.encode("utf-8")
+        if len(raw_bytes) <= max_diff_bytes:
+            return raw, []
+        clipped = raw_bytes[: max(0, max_diff_bytes)].decode("utf-8", errors="ignore")
+        return clipped + f"\n... [TRUNCATED at {max_diff_bytes} bytes]", [f"- `(raw diff)`: truncated (kept {len(clipped.encode('utf-8'))}/{len(raw_bytes)} bytes)"]
+
+    classified: list[tuple[int, int, str, str, bool, str, int, int, int]] = []
+    for idx, chunk in enumerate(chunks):
+        rel = _extract_diff_file_path(chunk)
+        tier, category, auto_fold = _classify_diff_file(rel)
+        added, removed = _count_diff_changes(chunk)
+        c_bytes = len(chunk.encode("utf-8"))
+        classified.append((tier, idx, rel, category, auto_fold, chunk, added, removed, c_bytes))
+
+    manifest: list[str] = []
+    kept_chunks: list[str] = []
+    for _tier, _idx, rel, category, auto_fold, _chunk, added, removed, c_bytes in classified:
+        if auto_fold:
+            manifest.append(f"- `{rel}`: auto-folded ({category}, +{added}/-{removed} lines, {c_bytes} bytes)")
+
+    candidates = sorted((row for row in classified if not row[4]), key=lambda r: (r[0], r[1]))
+    budget = max(0, int(max_diff_bytes))
+    used_bytes = 0
+    budget_exhausted = budget == 0
+
+    for _tier, _idx, rel, category, _auto_fold, chunk, added, removed, c_bytes in candidates:
+        sep_bytes = 1 if kept_chunks else 0
+        if not budget_exhausted and (used_bytes + sep_bytes + c_bytes) <= budget:
+            kept_chunks.append(chunk)
+            used_bytes += sep_bytes + c_bytes
+            continue
+
+        remaining = budget - used_bytes - sep_bytes
+        if not budget_exhausted and remaining >= 200:
+            clipped = chunk.encode("utf-8")[:remaining].decode("utf-8", errors="ignore").rstrip("\n")
+            kept_b = len(clipped.encode("utf-8"))
+            kept_chunks.append(clipped + f"\n... [TRUNCATED file diff: kept {kept_b}/{c_bytes} bytes]")
+            used_bytes = budget
+            budget_exhausted = True
+            manifest.append(
+                f"- `{rel}`: truncated ({category}, kept {kept_b}/{c_bytes} bytes, +{added}/-{removed} lines)"
+            )
+        else:
+            budget_exhausted = True
+            manifest.append(
+                f"- `{rel}`: omitted ({category}, budget exhausted, +{added}/-{removed} lines, {c_bytes} bytes)"
+            )
+
+    body = "\n".join(kept_chunks).strip() if kept_chunks else "(all changed files folded or omitted by diff budget; see manifest above)"
+    return body, manifest
+
+
+def build_review_packet(
+    root: Path,
+    *,
+    base_ref: str | None = None,
+    max_diff_bytes: int = 24_000,
+    task_id: str | None = None,
+) -> str:
+    task = _resolve_review_task(root, task_id)
     effective_base = base_ref or ("HEAD" if git_has_head(root) else None)
     stat_args = ["diff", "--stat"] + ([effective_base] if effective_base else [])
     diff_args = ["diff", "--no-color", "-U3"] + ([effective_base] if effective_base else [])
@@ -851,22 +1145,105 @@ def build_review_packet(root: Path, *, base_ref: str | None = None, max_diff_byt
     status_out = run_git(root, "status", "--short").strip() or "(clean)"
     stat_out = run_git(root, *stat_args).strip() or "(empty)"
     diff_out = run_git(root, *diff_args) or ""
-    if len(diff_out) > max_diff_bytes:
-        diff_out = diff_out[:max_diff_bytes] + f"\n... [TRUNCATED at {max_diff_bytes} chars]"
 
     paths = changed_paths(root, base_ref)
-    gate = verify_router.evaluate_completion_gate(root, base_ref=base_ref, staged_only=False)
-    domains = verify_router.select_domains(root, paths)
+    resolved_tid = str(task["id"]) if task else None
+    gate = verify_router.evaluate_completion_gate(root, base_ref=base_ref, staged_only=False, task_id=resolved_tid)
+    domains = list(gate.get("domains") or verify_router.select_domains(root, paths))
 
-    return "\n\n".join([
+    tree_hash = "unavailable"
+    try:
+        tree_hash = evidence.compute_worktree_tree_hash(root)
+    except evidence.EvidenceError:
+        pass
+
+    cfg = load_config(root)
+    header_lines = [
         f"# Review Packet (base={effective_base or 'WORKTREE'})",
+        f"- WorktreeTreeHash: `{tree_hash}`",
         f"- Changed paths ({len(paths)}): {', '.join(paths[:25]) or 'none'}",
         f"- Affected domains: {', '.join(domains) or 'docs/harness-only'}",
         f"- Completion Gate precheck: passed={gate['passed']}, issues={len(gate['issues'])}, warnings={len(gate['warnings'])}",
+        "- Review Scope Rule: Focus strictly on Spec boundaries, correctness, security, contracts, and assertion-decrease warnings. Skip code style nitpicking.",
+    ]
+
+    gate_data: dict[str, Any] | None = None
+    eval_data: dict[str, Any] | None = None
+    spec_section: str | None = None
+    risk_level = "L2"
+
+    if task is not None:
+        tid = str(task["id"])
+        risk_level = str(task.get("riskLevel") or "L2")
+        boundaries = [str(b) for b in (task.get("boundaries") or []) if str(b).strip()]
+        bound_domains, _ = _match_task_domains(cfg, boundaries)
+        for bd in bound_domains:
+            if bd not in domains:
+                domains.append(bd)
+
+        gate_data = _load_task_evidence_json(root, tid, "gate")
+        eval_data = _load_task_evidence_json(root, tid, "eval")
+        for gd_dom in (gate_data or {}).get("domains") or []:
+            if gd_dom not in domains:
+                domains.append(str(gd_dom))
+
+        spec_rel = str(task.get("specPath") or "").strip()
+        spec_hash = str(task.get("specHash") or "missing")
+        spec_body = ""
+        if spec_rel:
+            try:
+                spec_path = _resolve_within(root, spec_rel)
+                if spec_path.is_file():
+                    raw_spec = spec_path.read_bytes()
+                    spec_hash = hashlib.sha256(raw_spec).hexdigest()
+                    spec_body = raw_spec.decode("utf-8-sig", errors="replace").strip()
+            except BriefError:
+                pass
+
+        gate_summary = (
+            f"status={gate_data.get('status')} | domains={', '.join(gate_data.get('domains') or []) or 'none'} "
+            f"| issues={len(gate_data.get('issues') or [])} | warnings={len(gate_data.get('warnings') or [])} "
+            f"| human_gates_required={bool(gate_data.get('human_gates_required', False))}"
+            if gate_data
+            else "not-recorded"
+        )
+        eval_summary = (
+            f"status={eval_data.get('status')} | scope={eval_data.get('scope')} "
+            f"| passed={eval_data.get('passed_cases')}/{eval_data.get('total_cases')} "
+            f"| critical_failures={eval_data.get('critical_failures', 0)}"
+            if eval_data
+            else "not-recorded"
+        )
+        header_lines[1:1] = [
+            f"- Task: {tid} ({risk_level}) | Status: {task.get('status', 'TODO')}",
+            f"- Boundaries: {', '.join(boundaries) or 'none'}",
+            f"- Acceptance: {task.get('acceptance', '')}",
+            f"- Spec-Path: {spec_rel or 'none'} | Spec-Hash: `{spec_hash}`",
+        ]
+        header_lines.append(f"- Gate Evidence (gate.json): {gate_summary}")
+        header_lines.append(f"- Eval Evidence (eval.json): {eval_summary}")
+        if spec_body:
+            bounded_spec = spec_body if len(spec_body) <= 4000 else spec_body[:4000] + "\n... [SPEC TRUNCATED]"
+            spec_section = "## Spec Content\n" + bounded_spec
+
+    header_lines.append(f"- Bench Summary: {_summarize_bench_status(root, eval_data)}")
+
+    checklist = _build_adversarial_checklist(domains, risk_level=risk_level, gate_report=gate, gate_data=gate_data)
+    checklist_section = "## Adversarial Review Checklist\n" + "\n".join(f"- [ ] {item}" for item in checklist)
+
+    bounded_diff, manifest = _prioritize_and_bound_diff(diff_out, max_diff_bytes=max_diff_bytes)
+    manifest_section = "## Folded & Truncated Diff Manifest\n" + ("\n".join(manifest) if manifest else "- (none)")
+
+    sections = ["\n".join(header_lines), checklist_section]
+    if spec_section:
+        sections.append(spec_section)
+    sections.extend([
         "## Git Status\n```\n" + status_out + "\n```",
         "## Diff Stat\n```\n" + stat_out + "\n```",
-        "## Unified Diff\n```diff\n" + (diff_out.strip() or "(empty)") + "\n```",
+        manifest_section,
+        "## Unified Diff\n```diff\n" + bounded_diff + "\n```",
     ])
+    return "\n\n".join(sections)
 
 
 def generate_repo_map(root: Path) -> str:
@@ -912,7 +1289,18 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     if args.review:
-        print(build_review_packet(args.root, base_ref=args.base, max_diff_bytes=args.max_diff_bytes))
+        try:
+            print(
+                build_review_packet(
+                    args.root,
+                    base_ref=args.base,
+                    max_diff_bytes=args.max_diff_bytes,
+                    task_id=args.task,
+                )
+            )
+        except BriefError as exc:
+            print(f"[brief] {exc}", file=sys.stderr)
+            return 1
         return 0
     if args.repo_map:
         print(generate_repo_map(args.root))
