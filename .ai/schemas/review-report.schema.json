@@ -1,0 +1,86 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://ai-harness-template.local/schemas/review-report.schema.json",
+  "title": "AI Harness Adversarial Review Report",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "task_id",
+    "verdict",
+    "findings",
+    "checked_areas",
+    "unchecked_areas",
+    "worktree_tree_hash",
+    "spec_hash"
+  ],
+  "properties": {
+    "schema_version": { "type": "integer", "minimum": 1 },
+    "kind": { "type": "string", "const": "review" },
+    "task_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+    "status": {
+      "type": "string",
+      "enum": ["PASS", "FAIL", "SKIPPED", "NOT_APPLICABLE", "BLOCKED"]
+    },
+    "required": { "type": "boolean" },
+    "verdict": {
+      "type": "string",
+      "enum": ["PASS", "FAIL", "NEEDS_HUMAN", "BLOCKED"]
+    },
+    "worktree_tree_hash": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+    "spec_hash": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+    "spec_path": { "type": "string", "minLength": 1, "maxLength": 512 },
+    "created_at": { "type": "string", "format": "date-time" },
+    "reviewer_role": { "type": "string", "minLength": 1, "maxLength": 64 },
+    "summary": { "type": "string", "maxLength": 2000 },
+    "checked_areas": {
+      "type": "array",
+      "items": { "type": "string", "minLength": 1, "maxLength": 500 }
+    },
+    "unchecked_areas": {
+      "type": "array",
+      "items": { "type": "string", "minLength": 1, "maxLength": 500 }
+    },
+    "findings": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/finding" }
+    },
+    "items": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/checkItem" }
+    }
+  },
+  "$defs": {
+    "finding": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["severity", "title", "description"],
+      "properties": {
+        "severity": {
+          "type": "string",
+          "enum": ["CRITICAL", "HIGH", "MEDIUM", "LOW", "INFO"]
+        },
+        "title": { "type": "string", "minLength": 1, "maxLength": 300 },
+        "file": { "type": "string", "maxLength": 512 },
+        "line": { "type": "integer", "minimum": 1 },
+        "description": { "type": "string", "minLength": 1, "maxLength": 2000 },
+        "resolved": { "type": "boolean" }
+      }
+    },
+    "checkItem": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "status", "required"],
+      "properties": {
+        "name": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "status": {
+          "type": "string",
+          "enum": ["PASS", "FAIL", "SKIPPED", "NOT_APPLICABLE", "BLOCKED"]
+        },
+        "required": { "type": "boolean" },
+        "summary": { "type": "string", "maxLength": 2000 },
+        "log_relpath": { "type": "string", "maxLength": 512 },
+        "duration_ms": { "type": "integer", "minimum": 0 }
+      }
+    }
+  }
+}

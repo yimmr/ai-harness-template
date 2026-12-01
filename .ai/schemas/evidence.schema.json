@@ -1,0 +1,219 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://ai-harness-template.local/schemas/evidence.schema.json",
+  "title": "AI Harness Evidence Ledger Artifact",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "kind",
+    "task_id",
+    "status",
+    "required",
+    "spec_hash",
+    "worktree_tree_hash",
+    "created_at",
+    "items"
+  ],
+  "properties": {
+    "schema_version": { "type": "integer", "minimum": 1 },
+    "kind": {
+      "type": "string",
+      "enum": ["task", "gate", "eval", "review", "approval", "final"]
+    },
+    "task_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+    "status": {
+      "type": "string",
+      "enum": ["PASS", "FAIL", "SKIPPED", "NOT_APPLICABLE", "BLOCKED"]
+    },
+    "required": { "type": "boolean" },
+    "spec_hash": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+    "worktree_tree_hash": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+    "created_at": { "type": "string", "format": "date-time" },
+    "spec_path": { "type": "string", "minLength": 1, "maxLength": 512 },
+    "summary": { "type": "string", "maxLength": 2000 },
+    "items": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/checkItem" }
+    },
+    "title": { "type": "string", "minLength": 1, "maxLength": 300 },
+    "risk_level": { "type": "string", "enum": ["L0", "L1", "L2", "L3"] },
+    "owner": { "type": "string", "minLength": 1, "maxLength": 128 },
+    "base_commit": { "type": "string", "pattern": "^[0-9a-f]{7,64}$" },
+    "boundaries": {
+      "type": "array",
+      "items": { "type": "string", "minLength": 1, "maxLength": 256 }
+    },
+    "domains": {
+      "type": "array",
+      "items": { "type": "string", "minLength": 1, "maxLength": 64 }
+    },
+    "changed_paths": {
+      "type": "array",
+      "items": { "type": "string", "minLength": 1, "maxLength": 512 }
+    },
+    "issues": {
+      "type": "array",
+      "items": { "type": "string", "maxLength": 2000 }
+    },
+    "warnings": {
+      "type": "array",
+      "items": { "type": "string", "maxLength": 2000 }
+    },
+    "human_gates_required": { "type": "boolean" },
+    "mode": {
+      "type": "string",
+      "enum": ["gate", "staged-gate", "baseline", "check"]
+    },
+    "scope": { "type": "string", "maxLength": 500 },
+    "total_cases": { "type": "integer", "minimum": 0 },
+    "passed_cases": { "type": "integer", "minimum": 0 },
+    "failed_cases": { "type": "integer", "minimum": 0 },
+    "critical_failures": { "type": "integer", "minimum": 0 },
+    "metrics": {
+      "type": "object",
+      "additionalProperties": {
+        "type": ["number", "string", "boolean", "null"]
+      }
+    },
+    "verdict": {
+      "type": "string",
+      "enum": ["PASS", "FAIL", "NEEDS_HUMAN", "BLOCKED"]
+    },
+    "findings": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/finding" }
+    },
+    "checked_areas": {
+      "type": "array",
+      "items": { "type": "string", "minLength": 1, "maxLength": 500 }
+    },
+    "unchecked_areas": {
+      "type": "array",
+      "items": { "type": "string", "minLength": 1, "maxLength": 500 }
+    },
+    "reviewer_role": { "type": "string", "minLength": 1, "maxLength": 64 },
+    "decision": {
+      "type": "string",
+      "enum": ["APPROVED", "REJECTED", "NOT_REQUIRED", "PENDING"]
+    },
+    "approver": { "type": "string", "maxLength": 200 },
+    "approved_at": { "type": "string", "maxLength": 64 },
+    "notes": { "type": "string", "maxLength": 2000 },
+    "receipt_path": { "type": "string", "maxLength": 512 },
+    "commit_sha": { "type": "string", "pattern": "^[0-9a-f]{7,64}$" },
+    "commit_tree_hash": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+    "evidence_refs": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["task", "gate"],
+      "properties": {
+        "task": { "$ref": "#/$defs/evidenceRef" },
+        "gate": { "$ref": "#/$defs/evidenceRef" },
+        "eval": { "$ref": "#/$defs/evidenceRef" },
+        "review": { "$ref": "#/$defs/evidenceRef" },
+        "approval": { "$ref": "#/$defs/evidenceRef" }
+      }
+    },
+    "telemetry": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "turns": { "type": "integer", "minimum": 0 },
+        "max_ctx_tokens": { "type": "integer", "minimum": 0 },
+        "repair_attempts": { "type": "integer", "minimum": 0 },
+        "first_pass": { "type": "boolean" },
+        "estimated_cost": { "type": ["string", "number"] },
+        "escaped_defects": { "type": "integer", "minimum": 0 }
+      }
+    }
+  },
+  "allOf": [
+    {
+      "if": { "properties": { "kind": { "const": "task" } }, "required": ["kind"] },
+      "then": {
+        "required": ["title", "risk_level", "owner", "spec_path", "base_commit", "boundaries"]
+      }
+    },
+    {
+      "if": { "properties": { "kind": { "const": "gate" } }, "required": ["kind"] },
+      "then": {
+        "required": ["domains", "changed_paths", "issues", "warnings", "human_gates_required"]
+      }
+    },
+    {
+      "if": { "properties": { "kind": { "const": "eval" } }, "required": ["kind"] },
+      "then": {
+        "required": ["scope", "total_cases", "passed_cases", "failed_cases", "critical_failures"],
+        "properties": { "scope": { "minLength": 1 } }
+      }
+    },
+    {
+      "if": { "properties": { "kind": { "const": "review" } }, "required": ["kind"] },
+      "then": {
+        "required": ["verdict", "findings", "checked_areas", "unchecked_areas"]
+      }
+    },
+    {
+      "if": { "properties": { "kind": { "const": "approval" } }, "required": ["kind"] },
+      "then": {
+        "required": ["decision", "approver", "scope", "approved_at"]
+      }
+    },
+    {
+      "if": { "properties": { "kind": { "const": "final" } }, "required": ["kind"] },
+      "then": {
+        "required": ["commit_sha", "commit_tree_hash", "risk_level", "evidence_refs"]
+      }
+    }
+  ],
+  "$defs": {
+    "checkItem": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "status", "required"],
+      "properties": {
+        "name": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "status": {
+          "type": "string",
+          "enum": ["PASS", "FAIL", "SKIPPED", "NOT_APPLICABLE", "BLOCKED"]
+        },
+        "required": { "type": "boolean" },
+        "summary": { "type": "string", "maxLength": 2000 },
+        "log_relpath": { "type": "string", "maxLength": 512 },
+        "duration_ms": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "finding": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["severity", "title", "description"],
+      "properties": {
+        "severity": {
+          "type": "string",
+          "enum": ["CRITICAL", "HIGH", "MEDIUM", "LOW", "INFO"]
+        },
+        "title": { "type": "string", "minLength": 1, "maxLength": 300 },
+        "file": { "type": "string", "maxLength": 512 },
+        "line": { "type": "integer", "minimum": 1 },
+        "description": { "type": "string", "minLength": 1, "maxLength": 2000 },
+        "resolved": { "type": "boolean" }
+      }
+    },
+    "evidenceRef": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["path", "sha256", "status", "required", "worktree_tree_hash"],
+      "properties": {
+        "path": { "type": "string", "minLength": 1, "maxLength": 512 },
+        "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+        "status": {
+          "type": "string",
+          "enum": ["PASS", "FAIL", "SKIPPED", "NOT_APPLICABLE", "BLOCKED"]
+        },
+        "required": { "type": "boolean" },
+        "worktree_tree_hash": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
+      }
+    }
+  }
+}

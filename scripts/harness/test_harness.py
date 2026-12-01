@@ -32,6 +32,7 @@ if str(HARNESS_DIR) not in sys.path:
 
 import brief  # noqa: E402
 import doctor  # noqa: E402
+import evidence  # noqa: E402
 import harness_common  # noqa: E402
 import hook_guard  # noqa: E402
 import task_ledger  # noqa: E402
@@ -556,6 +557,477 @@ class ProfileMatrixAndDoctorTests(_SandboxMixin, unittest.TestCase):
         self.assertEqual(rep_host["profiles"]["evals"]["status"], "enabled")
         self.assertIn("missing_eval_tool_abc", rep_host["profiles"]["evals"]["missing"])
         self.assertIn("missing_eval_tool_abc", rep_host["missingRequired"])
+
+
+class EvidenceLedgerTests(_SandboxMixin, unittest.TestCase):
+    """H1-02 tests for evidence.py, .ai/schemas/*.json, subtree tree_hash, and fail-closed validation."""
+
+    def _spec_file(self, rel: str = ".ai/specs/H1-02-TEST.md", content: str = "# Spec\n- Boundary: src/\n") -> str:
+        p = self.root / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(content, encoding="utf-8")
+        return rel
+
+    def _copy_schemas_to_sandbox(self) -> None:
+        dst = self.root / ".ai" / "schemas"
+        dst.mkdir(parents=True, exist_ok=True)
+        for name in ("evidence.schema.json", "review-report.schema.json"):
+            (dst / name).write_text((TEMPLATE_ROOT / ".ai" / "schemas" / name).read_text(encoding="utf-8"), encoding="utf-8")
+
+    def test_schemas_exist_and_define_required_enums_and_kinds(self):
+        ev_schema_path = TEMPLATE_ROOT / ".ai" / "schemas" / "evidence.schema.json"
+        rv_schema_path = TEMPLATE_ROOT / ".ai" / "schemas" / "review-report.schema.json"
+        self.assertTrue(ev_schema_path.is_file())
+        self.assertTrue(rv_schema_path.is_file())
+
+        ev_schema = json.loads(ev_schema_path.read_text(encoding="utf-8"))
+        rv_schema = json.loads(rv_schema_path.read_text(encoding="utf-8"))
+        self.assertEqual(
+            set(ev_schema["properties"]["kind"]["enum"]),
+            {"task", "gate", "eval", "review", "approval", "final"},
+        )
+        self.assertEqual(
+            set(ev_schema["properties"]["status"]["enum"]),
+            {"PASS", "FAIL", "SKIPPED", "NOT_APPLICABLE", "BLOCKED"},
+        )
+        for key in ("task_id", "verdict", "findings", "checked_areas", "unchecked_areas", "worktree_tree_hash", "spec_hash"):
+            self.assertIn(key, rv_schema["required"])
+
+    def test_worktree_tree_hash_excludes_meta_files_and_tracks_business_mutations(self):
+        h0 = evidence.compute_worktree_tree_hash(self.root)
+        self.assertRegex(h0, r"^[0-9a-f]{64}$")
+
+        # Modifying .ai/tasks.json, .ai/handoff.md, and .cache/ must NOT change business subtree tree_hash.
+        (self.root / ".ai" / "tasks.json").write_text('{"version": 1, "tasks": [{"id": "X"}]}\n', encoding="utf-8")
+        (self.root / ".ai" / "handoff.md").write_text("# Handoff\n- Updated status\n", encoding="utf-8")
+        (self.root / ".cache" / "ephemeral.log").parent.mkdir(parents=True, exist_ok=True)
+        (self.root / ".cache" / "ephemeral.log").write_text("noise\n", encoding="utf-8")
+        self.assertEqual(evidence.compute_worktree_tree_hash(self.root), h0)
+
+        # Adding an untracked business file immediately changes tree_hash.
+        (self.root / "src").mkdir(exist_ok=True)
+        (self.root / "src" / "feature.py").write_text("def run():\n    return 1\n", encoding="utf-8")
+        h_added = evidence.compute_worktree_tree_hash(self.root)
+        self.assertNotEqual(h_added, h0)
+
+        # Modifying 1 byte in a tracked file changes tree_hash.
+        (self.root / "AGENTS.md").write_text("# Agents\nKeep concise!\n", encoding="utf-8")
+        h_mod = evidence.compute_worktree_tree_hash(self.root)
+        self.assertNotEqual(h_mod, h_added)
+
+        # Deleting a tracked file changes tree_hash.
+        (self.root / "tests" / "sample.test.ts").unlink()
+        h_del = evidence.compute_worktree_tree_hash(self.root)
+        self.assertNotEqual(h_del, h_mod)
+
+        # Committing business files (while leaving .ai/tasks.json & .ai/handoff.md dirty) yields identical commit tree_hash.
+        self._git("add", "--", "src/feature.py", "AGENTS.md")
+        self._git("rm", "-q", "--", "tests/sample.test.ts")
+        self._git("-c", "user.name=Test", "-c", "user.email=t@e.invalid", "-c", "commit.gpgsign=false", "commit", "-qm", "biz")
+        sha = self._git("rev-parse", "HEAD").strip()
+        self.assertEqual(evidence.compute_commit_tree_hash(self.root, sha), h_del)
+
+        # Fail-closed on non-git dir or invalid commit SHA.
+        non_git = self.root / ".cache" / "not-git"
+        non_git.mkdir(parents=True, exist_ok=True)
+        with self.assertRaises(evidence.EvidenceError):
+            evidence.compute_worktree_tree_hash(non_git)
+        with self.assertRaises(evidence.EvidenceError):
+            evidence.compute_commit_tree_hash(self.root, "0000000deadbeef")
+
+    def test_required_skipped_rule_and_status_semantics(self):
+        self._copy_schemas_to_sandbox()
+        spec_rel = self._spec_file()
+        spec_hash = evidence.compute_spec_hash(self.root, spec_rel)
+        tree_hash = evidence.compute_worktree_tree_hash(self.root)
+
+        self.assertEqual(
+            evidence.compute_overall_status([
+                {"name": "lint", "status": "PASS", "required": True},
+                {"name": "unit", "status": "SKIPPED", "required": True},
+            ]),
+            "FAIL",
+        )
+        self.assertEqual(
+            evidence.compute_overall_status([
+                {"name": "lint", "status": "PASS", "required": True},
+                {"name": "opt", "status": "SKIPPED", "required": False},
+                {"name": "host", "status": "NOT_APPLICABLE", "required": False},
+            ]),
+            "PASS",
+        )
+
+        # Writing gate evidence with Required=SKIPPED item produces status=FAIL and non-passing.
+        gate_path = evidence.record_gate_evidence(
+            self.root,
+            "TASK-REQ-SKIP",
+            spec_hash=spec_hash,
+            worktree_tree_hash=tree_hash,
+            domains=["python"],
+            changed_paths=["src/app.py"],
+            items=[
+                {"name": "python:unittest", "status": "SKIPPED", "required": True, "summary": "skipped unexpectedly"},
+            ],
+        )
+        gate_data = evidence.read_evidence(self.root, "TASK-REQ-SKIP", "gate")
+        self.assertEqual(gate_data["status"], "FAIL")
+        self.assertEqual(evidence.effective_status(gate_data), "FAIL")
+        self.assertFalse(evidence.is_passing_evidence(gate_data))
+
+        # Forging status=PASS on disk when a required item is SKIPPED must fail closed.
+        forged = dict(gate_data)
+        forged["status"] = "PASS"
+        gate_path.write_text(json.dumps(forged, indent=2), encoding="utf-8")
+        with self.assertRaises(evidence.EvidenceError):
+            evidence.read_evidence(self.root, "TASK-REQ-SKIP", "gate")
+
+        # Top-level required=True with status=SKIPPED must evaluate as FAIL and fail closed.
+        top_skip = dict(gate_data)
+        top_skip["required"] = True
+        top_skip["status"] = "SKIPPED"
+        top_skip["items"] = []
+        self.assertEqual(evidence.effective_status(top_skip), "FAIL")
+        self.assertFalse(evidence.is_passing_evidence(top_skip))
+        gate_path.write_text(json.dumps(top_skip, indent=2), encoding="utf-8")
+        with self.assertRaises(evidence.EvidenceError):
+            evidence.read_evidence(self.root, "TASK-REQ-SKIP", "gate")
+
+        # Non-required NOT_APPLICABLE eval passes, whereas required NOT_APPLICABLE does not pass.
+        evidence.record_eval_evidence(
+            self.root,
+            "TASK-REQ-SKIP",
+            spec_hash=spec_hash,
+            worktree_tree_hash=tree_hash,
+            scope="none",
+            status="NOT_APPLICABLE",
+            required=False,
+        )
+        eval_na = evidence.read_evidence(self.root, "TASK-REQ-SKIP", "eval")
+        self.assertTrue(evidence.is_passing_evidence(eval_na))
+        eval_req_na = {**eval_na, "required": True}
+        self.assertFalse(evidence.is_passing_evidence(eval_req_na))
+
+    def test_schema_validation_rejects_missing_fields_bad_types_and_corrupt_files(self):
+        self._copy_schemas_to_sandbox()
+        spec_rel = self._spec_file()
+        spec_hash = evidence.compute_spec_hash(self.root, spec_rel)
+        tree_hash = evidence.compute_worktree_tree_hash(self.root)
+
+        # Missing required fields & bad hash format & boolean-as-integer trap.
+        bad_payloads = [
+            {"kind": "gate", "task_id": "T1"},  # missing fields
+            {
+                "schema_version": True,  # bool is subclass of int in Python!
+                "kind": "gate",
+                "task_id": "T1",
+                "status": "PASS",
+                "required": True,
+                "spec_hash": spec_hash,
+                "worktree_tree_hash": tree_hash,
+                "created_at": "2026-12-01T12:00:00Z",
+                "items": [],
+                "domains": [],
+                "changed_paths": [],
+                "issues": [],
+                "warnings": [],
+                "human_gates_required": False,
+            },
+            {
+                "schema_version": 1,
+                "kind": "gate",
+                "task_id": "T1",
+                "status": "BOGUS",
+                "required": True,
+                "spec_hash": "not-a-sha256",
+                "worktree_tree_hash": tree_hash,
+                "created_at": "2026-12-01T12:00:00Z",
+                "items": [],
+                "domains": [],
+                "changed_paths": [],
+                "issues": [],
+                "warnings": [],
+                "human_gates_required": False,
+                "unexpected_extra_key": 1,
+            },
+        ]
+        for bad in bad_payloads:
+            errs = evidence.validate_evidence_payload(self.root, bad)
+            self.assertTrue(errs, f"Expected validation errors for {bad}")
+            with self.assertRaises(evidence.EvidenceError):
+                evidence.write_evidence(self.root, "T1", "gate", bad)
+
+        # Review report validation: unresolved CRITICAL/HIGH finding cannot pass.
+        bad_review = {
+            "task_id": "T1",
+            "verdict": "PASS",
+            "findings": [
+                {"severity": "CRITICAL", "title": "Auth bypass", "description": "Missing check", "resolved": False}
+            ],
+            "checked_areas": ["auth"],
+            "unchecked_areas": [],
+            "worktree_tree_hash": tree_hash,
+            "spec_hash": spec_hash,
+        }
+        self.assertTrue(evidence.validate_review_report(self.root, bad_review))
+        with self.assertRaises(evidence.EvidenceError):
+            evidence.record_review_evidence(
+                self.root,
+                "T1",
+                spec_hash=spec_hash,
+                worktree_tree_hash=tree_hash,
+                verdict="PASS",
+                findings=bad_review["findings"],
+                checked_areas=["auth"],
+                unchecked_areas=[],
+            )
+
+        # Corrupt JSON on disk fails closed.
+        corrupt_path = evidence.evidence_path(self.root, "T1", "gate")
+        corrupt_path.parent.mkdir(parents=True, exist_ok=True)
+        corrupt_path.write_text("{corrupt json", encoding="utf-8")
+        with self.assertRaises(evidence.EvidenceError):
+            evidence.read_evidence(self.root, "T1", "gate")
+
+        # Corrupt schema file in sandbox fails closed.
+        (self.root / ".ai" / "schemas" / "evidence.schema.json").write_text("{broken", encoding="utf-8")
+        with self.assertRaises(evidence.EvidenceError):
+            evidence.validate_evidence_payload(self.root, bad_payloads[0])
+
+    def test_secret_and_privacy_prohibition_and_sanitization(self):
+        self._copy_schemas_to_sandbox()
+        spec_rel = self._spec_file()
+        spec_hash = evidence.compute_spec_hash(self.root, spec_rel)
+        tree_hash = evidence.compute_worktree_tree_hash(self.root)
+
+        # Writing raw secret into summary must be rejected before disk write.
+        with self.assertRaises(evidence.EvidenceError):
+            evidence.record_gate_evidence(
+                self.root,
+                "TASK-SEC",
+                spec_hash=spec_hash,
+                worktree_tree_hash=tree_hash,
+                domains=["python"],
+                changed_paths=["src/app.py"],
+                items=[
+                    {"name": "scan", "status": "FAIL", "required": True, "summary": "leaked key sk-live-abcdef1234567890abcd"}
+                ],
+            )
+        self.assertFalse(evidence.evidence_path(self.root, "TASK-SEC", "gate").exists())
+
+        # Sanitizer strips secrets & PII cleanly, allowing safe persistence.
+        clean_summary = evidence.sanitize_summary(
+            "Found sk-live-abcdef1234567890abcd and email alice@gmail.com in ghp_1234567890abcdef12345678"
+        )
+        self.assertNotIn("sk-live-", clean_summary)
+        self.assertNotIn("alice@gmail.com", clean_summary)
+        self.assertNotIn("ghp_1234567890", clean_summary)
+        self.assertIn("[REDACTED]", clean_summary)
+
+        path = evidence.record_gate_evidence(
+            self.root,
+            "TASK-SEC",
+            spec_hash=spec_hash,
+            worktree_tree_hash=tree_hash,
+            domains=["python"],
+            changed_paths=["src/app.py"],
+            items=[{"name": "scan", "status": "FAIL", "required": True, "summary": clean_summary}],
+        )
+        loaded = evidence.read_evidence(self.root, "TASK-SEC", "gate")
+        self.assertEqual(loaded["status"], "FAIL")
+
+        # Tampering file on disk to re-inject a secret fails closed on read.
+        tampered = dict(loaded)
+        tampered["summary"] = "-----BEGIN RSA PRIVATE KEY-----"
+        path.write_text(json.dumps(tampered, indent=2), encoding="utf-8")
+        with self.assertRaises(evidence.EvidenceError):
+            evidence.read_evidence(self.root, "TASK-SEC", "gate")
+
+    def test_six_evidence_lifecycle_and_final_reverse_traceability(self):
+        self._copy_schemas_to_sandbox()
+        spec_rel = self._spec_file(".ai/specs/TASK-101.md", "# Spec TASK-101\n- Only touch src/\n")
+        self._git(
+            "add",
+            "--",
+            spec_rel,
+            ".ai/schemas/evidence.schema.json",
+            ".ai/schemas/review-report.schema.json",
+        )
+        self._git("-c", "user.name=Test", "-c", "user.email=t@e.invalid", "-c", "commit.gpgsign=false", "commit", "-qm", "add spec")
+        base_sha = self._git("rev-parse", "HEAD").strip()
+        spec_hash = evidence.compute_spec_hash(self.root, spec_rel)
+
+        # 1. Task claim evidence at T0.
+        t0_hash = evidence.compute_worktree_tree_hash(self.root)
+        evidence.record_task_evidence(
+            self.root,
+            "TASK-101",
+            title="Implement feature",
+            risk_level="L3",
+            owner="Builder",
+            spec_path=spec_rel,
+            spec_hash=spec_hash,
+            base_commit=base_sha,
+            boundaries=["src/"],
+            worktree_tree_hash=t0_hash,
+        )
+
+        # 2. Implement business code (T1 != T0).
+        (self.root / "src").mkdir(exist_ok=True)
+        (self.root / "src" / "feature.py").write_text("VALUE = 42\n", encoding="utf-8")
+        t1_hash = evidence.compute_worktree_tree_hash(self.root)
+        self.assertNotEqual(t1_hash, t0_hash)
+
+        # 3. Record gate, eval, review, approval at T1.
+        evidence.record_gate_evidence(
+            self.root,
+            "TASK-101",
+            spec_hash=spec_hash,
+            worktree_tree_hash=t1_hash,
+            domains=["python"],
+            changed_paths=["src/feature.py"],
+            items=[{"name": "python:unittest", "status": "PASS", "required": True, "summary": "1/1 ok"}],
+        )
+        evidence.record_eval_evidence(
+            self.root,
+            "TASK-101",
+            spec_hash=spec_hash,
+            worktree_tree_hash=t1_hash,
+            scope="offline-evals",
+            total_cases=5,
+            passed_cases=5,
+            failed_cases=0,
+            critical_failures=0,
+            items=[{"name": "prompt-injection", "status": "PASS", "required": True}],
+        )
+        evidence.record_review_evidence(
+            self.root,
+            "TASK-101",
+            spec_hash=spec_hash,
+            worktree_tree_hash=t1_hash,
+            verdict="PASS",
+            findings=[],
+            checked_areas=["spec", "src/feature.py"],
+            unchecked_areas=[],
+        )
+
+        # Missing L3 approval must fail record_final_evidence before commit/approval!
+        self._git("add", "--", "src/feature.py")
+        self._git("-c", "user.name=Test", "-c", "user.email=t@e.invalid", "-c", "commit.gpgsign=false", "commit", "-qm", "feat")
+        feat_sha = self._git("rev-parse", "HEAD").strip()
+
+        with self.assertRaises(evidence.EvidenceError):
+            evidence.record_final_evidence(
+                self.root,
+                "TASK-101",
+                commit_sha=feat_sha,
+                risk_level="L3",
+                spec_hash=spec_hash,
+            )
+
+        # Record L3 approval bound to T1.
+        evidence.record_approval_evidence(
+            self.root,
+            "TASK-101",
+            spec_hash=spec_hash,
+            worktree_tree_hash=t1_hash,
+            decision="APPROVED",
+            approver="human-lead",
+            scope="L3:offline-evals",
+            approved_at="2026-12-01T13:00:00Z",
+        )
+
+        # Tampering worktree after gate must fail verify_worktree check!
+        (self.root / "src" / "feature.py").write_text("VALUE = 99\n", encoding="utf-8")
+        with self.assertRaises(evidence.EvidenceError):
+            evidence.read_evidence(self.root, "TASK-101", "gate", verify_worktree=True)
+        # Restore committed state; meta edits to tasks.json/handoff.md remain allowed.
+        self._git("checkout", "--", "src/feature.py")
+        (self.root / ".ai" / "tasks.json").write_text('{"version": 1, "tasks": []}\n', encoding="utf-8")
+        gate_ok = evidence.read_evidence(self.root, "TASK-101", "gate", verify_worktree=True)
+        self.assertEqual(gate_ok["worktree_tree_hash"], t1_hash)
+
+        # 4. Finalize & reverse-trace all 5 upstream artifacts from final.json.
+        final_path = evidence.record_final_evidence(
+            self.root,
+            "TASK-101",
+            commit_sha=feat_sha,
+            risk_level="L3",
+            spec_hash=spec_hash,
+            telemetry={"turns": 8, "max_ctx_tokens": 42000, "repair_attempts": 0, "first_pass": True, "estimated_cost": "UNKNOWN", "escaped_defects": 0},
+        )
+        self.assertTrue(final_path.is_file())
+        traced = evidence.trace_final_evidence(self.root, "TASK-101")
+        self.assertEqual(set(traced["refs"].keys()), {"task", "gate", "eval", "review", "approval"})
+        self.assertEqual(traced["commit_sha"], feat_sha)
+        self.assertEqual(traced["worktree_tree_hash"], t1_hash)
+
+        # Tampering an upstream evidence file breaks sha256 trace verification!
+        gate_file = evidence.evidence_path(self.root, "TASK-101", "gate")
+        gate_obj = json.loads(gate_file.read_text(encoding="utf-8"))
+        gate_obj["summary"] = "altered-after-final"
+        gate_file.write_text(json.dumps(gate_obj, indent=2), encoding="utf-8")
+        with self.assertRaises(evidence.EvidenceError):
+            evidence.trace_final_evidence(self.root, "TASK-101")
+
+        # Path traversal task_id is rejected.
+        with self.assertRaises(evidence.EvidenceError):
+            evidence.evidence_path(self.root, "../escape", "gate")
+
+    def test_evidence_cli_commands(self):
+        self._copy_schemas_to_sandbox()
+        spec_rel = self._spec_file()
+        spec_hash = evidence.compute_spec_hash(self.root, spec_rel)
+        tree_hash = evidence.compute_worktree_tree_hash(self.root)
+
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = evidence.main(["tree-hash", "--root", str(self.root), "--json"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(json.loads(out.getvalue())["worktree_tree_hash"], tree_hash)
+
+        gate_path = evidence.record_gate_evidence(
+            self.root,
+            "CLI-01",
+            spec_hash=spec_hash,
+            worktree_tree_hash=tree_hash,
+            domains=["python"],
+            changed_paths=[],
+            items=[{"name": "unit", "status": "PASS", "required": True}],
+        )
+        out_val = io.StringIO()
+        with contextlib.redirect_stdout(out_val):
+            rc_val = evidence.main(["validate", str(gate_path), "--kind", "gate", "--verify-worktree", "--root", str(self.root), "--json"])
+        self.assertEqual(rc_val, 0)
+        self.assertTrue(json.loads(out_val.getvalue())["ok"])
+
+        # Modify worktree -> validate --verify-worktree fails non-zero.
+        (self.root / "AGENTS.md").write_text("# Modified\n", encoding="utf-8")
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            rc_stale = evidence.main(["validate", str(gate_path), "--kind", "gate", "--verify-worktree", "--root", str(self.root)])
+        self.assertNotEqual(rc_stale, 0)
+
+        # Standalone review-report CLI validation.
+        standalone_rv = self.root / ".cache" / "standalone-review.json"
+        standalone_rv.write_text(
+            json.dumps({
+                "task_id": "CLI-01",
+                "verdict": "PASS",
+                "findings": [],
+                "checked_areas": ["diff"],
+                "unchecked_areas": [],
+                "worktree_tree_hash": tree_hash,
+                "spec_hash": spec_hash,
+            }),
+            encoding="utf-8",
+        )
+        out_rv = io.StringIO()
+        with contextlib.redirect_stdout(out_rv):
+            rc_rv = evidence.main(["validate", str(standalone_rv), "--review-report", "--root", str(self.root), "--json"])
+        self.assertEqual(rc_rv, 0)
+        rv_rep = json.loads(out_rv.getvalue())
+        self.assertTrue(rv_rep["ok"])
+        self.assertTrue(rv_rep["passing"])
+        self.assertEqual(rv_rep["effective_status"], "PASS")
 
 
 if __name__ == "__main__":
