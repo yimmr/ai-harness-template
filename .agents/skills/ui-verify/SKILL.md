@@ -1,17 +1,18 @@
 ---
 name: ui-verify
-description: Drive live UI or WebView2 CDP targets via Playwright CLI scripts, verify zero console/page errors and interactions, and persist regression tests.
+description: Drive reference fixtures, live web previews, or WebView2 CDP targets via Playwright CLI scripts, verify zero console/page errors and interactions, and persist regression tests.
 ---
 
 # UI Runtime Verification Loop (Playwright CLI First)
 
 编码阶段优先使用 **Playwright CLI 脚本**而非常驻挂载重型 MCP 工具定义，以保持主会话 KV-Cache 稳定并自动沉淀回归资产：
 
-1. **驱动与断言**：
-   - Web / Vite 预览：运行 `npx playwright test` 执行 `tests/e2e/smoke.spec.ts`（覆盖页面可渲染、零 `console.error` / `pageerror`、核心交互状态变更及布局断言）。
-   - 桌面 WebView2 / Electron：通过环境变量 `CDP_ENDPOINT=http://127.0.0.1:9222` 让 Playwright 挂载调试端口驱动真实桌面壳界面。
+1. **三模式驱动与断言**：
+   - **Reference Fixture（零构建静态夹具）**：运行 `E2E_MODE=fixture npx playwright test` 执行 `tests/e2e/fixture.spec.ts` 与 `smoke.spec.ts`（静态托管 `tests/fixtures/web/index.html`，覆盖表单校验、`localStorage` 刷新持久化、零 `console.error` / `pageerror`、非零包围盒与无横向溢出；可选设置 `E2E_VISUAL_CHECK=1` 启用截图比对）。夹具产物标注 `scope: reference-fixture`，**严禁**冒充宿主应用验收结论。
+   - **Web / Vite 预览**：运行 `npx playwright test` 执行 `tests/e2e/smoke.spec.ts`（指向 `E2E_BASE_URL`，默认 `http://127.0.0.1:4173`）。
+   - **桌面 WebView2 / Electron**：通过环境变量 `CDP_ENDPOINT=http://127.0.0.1:9222` 让 Playwright 挂载调试端口驱动真实桌面壳界面。
 2. **失败自愈与回归固化**：
-   - 遇到渲染异常、空面板或控制台报错时，查看 `.cache/playwright-report/` 或失败截图（最多自愈 2 轮）；
-   - 每个修复的 UI 缺陷都必须作为持久断言保留在 `tests/e2e/` 中，不得跑完即删。
+   - 失败自动保留 Trace 与截图至 `.cache/playwright-report/`；遇到渲染异常、空面板或控制台报错时排查报告并自愈（同一失败最多 2 轮）；
+   - 每个修复的 UI 缺陷都必须作为持久断言保留在 `tests/e2e/` 中，不得跑完即删或用 `.skip()` 绕过。
 3. **视觉与技术分离**：
    - Playwright 全绿仅代表功能/可访问性/无报错通过；涉及整体审美与布局调整时仍需交由人类实机预览确认。

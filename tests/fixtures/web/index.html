@@ -1,0 +1,638 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>AI Harness Reference Fixture — Settings Panel</title>
+    <style>
+      :root {
+        --bg: #f6f8fa;
+        --surface: #ffffff;
+        --text: #1f2328;
+        --muted: #57606a;
+        --border: #59636e;
+        --border-subtle: #d0d7de;
+        --accent: #0969da;
+        --accent-contrast: #ffffff;
+        --danger: #cf222e;
+        --danger-bg: #ffebe9;
+        --success: #1a7f37;
+        --success-bg: #dafbe1;
+        --badge-bg: #ddf4ff;
+        --badge-text: #0550ae;
+        color-scheme: light;
+      }
+
+      :root[data-theme='dark'] {
+        --bg: #0d1117;
+        --surface: #161b22;
+        --text: #e6edf3;
+        --muted: #8b949e;
+        --border: #6e7681;
+        --border-subtle: #30363d;
+        --accent: #2f81f7;
+        --accent-contrast: #ffffff;
+        --danger: #ff7b72;
+        --danger-bg: #3b1219;
+        --success: #3fb950;
+        --success-bg: #102a17;
+        --badge-bg: #13233a;
+        --badge-text: #79c0ff;
+        color-scheme: dark;
+      }
+
+      *,
+      *::before,
+      *::after {
+        box-sizing: border-box;
+      }
+
+      body {
+        margin: 0;
+        font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+        line-height: 1.5;
+        background-color: var(--bg);
+        color: var(--text);
+        padding: 1.25rem;
+      }
+
+      .container {
+        max-width: 640px;
+        width: 100%;
+        margin-inline: auto;
+        background-color: var(--surface);
+        border: 1px solid var(--border-subtle);
+        border-radius: 12px;
+        padding: 1.5rem;
+      }
+
+      header {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: space-between;
+        gap: 0.75rem;
+        margin-block-end: 1.25rem;
+        padding-block-end: 1rem;
+        border-block-end: 1px solid var(--border-subtle);
+      }
+
+      h1 {
+        margin: 0;
+        font-size: 1.35rem;
+      }
+
+      .badge {
+        display: inline-flex;
+        align-items: center;
+        padding: 0.25rem 0.625rem;
+        border-radius: 999px;
+        font-size: 0.8125rem;
+        font-weight: 600;
+        background-color: var(--badge-bg);
+        color: var(--badge-text);
+      }
+
+      .summary-banner {
+        padding: 0.75rem 1rem;
+        border-radius: 8px;
+        border: 1px solid var(--border-subtle);
+        margin-block-end: 1.25rem;
+        font-size: 0.9375rem;
+      }
+
+      .summary-banner.error {
+        border-color: var(--danger);
+        background-color: var(--danger-bg);
+        color: var(--danger);
+      }
+
+      .summary-banner.success {
+        border-color: var(--success);
+        background-color: var(--success-bg);
+        color: var(--success);
+      }
+
+      .field {
+        display: flex;
+        flex-direction: column;
+        align-items: stretch;
+        gap: 0.35rem;
+        margin-block-end: 1.25rem;
+      }
+
+      label {
+        font-weight: 600;
+      }
+
+      .hint {
+        font-size: 0.875rem;
+        color: var(--muted);
+      }
+
+      input[type='text'],
+      input[type='url'],
+      select {
+        width: 100%;
+        min-height: 48px;
+        padding: 0.625rem 0.75rem;
+        font: inherit;
+        font-size: max(1rem, 1em);
+        color: var(--text);
+        background-color: var(--surface);
+        border: 1.5px solid var(--border);
+        border-radius: 8px;
+      }
+
+      input:focus-visible,
+      select:focus-visible,
+      button:focus-visible {
+        outline: 3px solid var(--accent);
+        outline-offset: 2px;
+      }
+
+      :is(input:user-invalid, select:user-invalid, .user-invalid-fallback) {
+        border-color: var(--danger);
+        background-color: var(--danger-bg);
+      }
+
+      .error-msg {
+        visibility: hidden;
+        min-height: 1.375rem;
+        color: var(--danger);
+        font-size: 0.875rem;
+        font-weight: 500;
+      }
+
+      .error-msg.visible,
+      :is(input:user-invalid, select:user-invalid, .user-invalid-fallback) ~ .error-msg {
+        visibility: visible;
+      }
+
+      fieldset {
+        border: 1px solid var(--border-subtle);
+        border-radius: 8px;
+        padding: 1rem;
+        margin: 0 0 1.25rem 0;
+      }
+
+      legend {
+        font-weight: 600;
+        padding-inline: 0.375rem;
+      }
+
+      .checkbox-row {
+        display: flex;
+        align-items: center;
+        gap: 0.625rem;
+        min-height: 48px;
+      }
+
+      input[type='checkbox'] {
+        width: 1.25rem;
+        height: 1.25rem;
+        accent-color: var(--accent);
+        flex-shrink: 0;
+      }
+
+      .actions {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 0.75rem;
+        margin-block-start: 1.5rem;
+      }
+
+      button {
+        min-height: 48px;
+        padding: 0.625rem 1.125rem;
+        font: inherit;
+        font-size: max(1rem, 1em);
+        font-weight: 600;
+        border-radius: 8px;
+        border: 1px solid var(--border);
+        cursor: pointer;
+      }
+
+      .btn-primary {
+        background-color: var(--accent);
+        border-color: var(--accent);
+        color: var(--accent-contrast);
+      }
+
+      .btn-secondary {
+        background-color: var(--surface);
+        color: var(--text);
+      }
+
+      .btn-danger {
+        background-color: var(--danger-bg);
+        border-color: var(--danger);
+        color: var(--danger);
+      }
+
+      .diagnostics {
+        margin-block-start: 1.5rem;
+        padding-block-start: 1.25rem;
+        border-block-start: 1px solid var(--border-subtle);
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: space-between;
+        gap: 0.75rem;
+      }
+
+      .visually-hidden:where(:not(:focus-within, :active)) {
+        position: absolute !important;
+        clip-path: inset(50%) !important;
+        overflow: hidden !important;
+        width: 1px !important;
+        height: 1px !important;
+        margin: -1px !important;
+        padding: 0 !important;
+        border: 0 !important;
+        white-space: nowrap !important;
+      }
+    </style>
+  </head>
+  <body>
+    <main
+      id="app-root"
+      class="container"
+      data-testid="settings-panel"
+      data-scope="reference-fixture"
+    >
+      <header>
+        <div>
+          <h1 id="settings-heading">Harness Settings Fixture</h1>
+          <p class="hint" id="persisted-summary" data-testid="persisted-summary">
+            No saved overrides yet (using defaults).
+          </p>
+        </div>
+        <span class="badge" data-testid="scope-badge">scope: reference-fixture</span>
+      </header>
+
+      <div
+        id="form-status"
+        class="summary-banner"
+        role="status"
+        aria-live="polite"
+        data-testid="form-status"
+        hidden
+      ></div>
+
+      <form id="settings-form" aria-labelledby="settings-heading" novalidate>
+        <div class="field">
+          <label for="workspace-name">
+            Workspace Name <span aria-hidden="true">*</span>
+          </label>
+          <span id="workspace-name-hint" class="hint">
+            3–40 characters; letters, numbers, dot, underscore, or hyphen.
+          </span>
+          <input
+            type="text"
+            id="workspace-name"
+            name="workspaceName"
+            required
+            minlength="3"
+            maxlength="40"
+            pattern="[A-Za-z0-9][A-Za-z0-9._\-]{2,39}"
+            autocomplete="off"
+            autocorrect="off"
+            autocapitalize="none"
+            spellcheck="false"
+            aria-describedby="workspace-name-hint"
+            aria-invalid="false"
+            data-error="workspace-name-error"
+            data-testid="workspace-name-input"
+          />
+          <div id="workspace-name-error" class="error-msg" data-testid="workspace-name-error">
+            <span role="img" aria-label="Error">Error:</span> Enter 3–40 valid identifier characters starting with a letter or digit.
+          </div>
+        </div>
+
+        <div class="field">
+          <label for="api-endpoint">
+            Gateway Endpoint URL <span aria-hidden="true">*</span>
+          </label>
+          <span id="api-endpoint-hint" class="hint">
+            Must begin with http:// or https:// (e.g. https://gateway.example.local).
+          </span>
+          <input
+            type="url"
+            id="api-endpoint"
+            name="apiEndpoint"
+            required
+            pattern="https?://.+"
+            autocomplete="url"
+            autocorrect="off"
+            autocapitalize="none"
+            spellcheck="false"
+            aria-describedby="api-endpoint-hint"
+            aria-invalid="false"
+            data-error="api-endpoint-error"
+            data-testid="api-endpoint-input"
+          />
+          <div id="api-endpoint-error" class="error-msg" data-testid="api-endpoint-error">
+            <span role="img" aria-label="Error">Error:</span> Enter a valid http:// or https:// URL.
+          </div>
+        </div>
+
+        <div class="field">
+          <label for="max-turns">
+            Max Session Turns <span aria-hidden="true">*</span>
+          </label>
+          <span id="max-turns-hint" class="hint">
+            Integer between 1 and 60.
+          </span>
+          <input
+            type="text"
+            inputmode="numeric"
+            id="max-turns"
+            name="maxTurns"
+            required
+            pattern="([1-9]|[1-5][0-9]|60)"
+            autocomplete="off"
+            aria-describedby="max-turns-hint"
+            aria-invalid="false"
+            data-error="max-turns-error"
+            data-testid="max-turns-input"
+          />
+          <div id="max-turns-error" class="error-msg" data-testid="max-turns-error">
+            <span role="img" aria-label="Error">Error:</span> Enter a whole number from 1 to 60.
+          </div>
+        </div>
+
+        <fieldset>
+          <legend>Display &amp; Telemetry Preferences</legend>
+
+          <div class="field">
+            <label for="theme-mode">Theme Mode</label>
+            <select
+              id="theme-mode"
+              name="themeMode"
+              aria-invalid="false"
+              data-testid="theme-mode-select"
+            >
+              <option value="system">System</option>
+              <option value="light">Light</option>
+              <option value="dark">Dark</option>
+            </select>
+          </div>
+
+          <div class="checkbox-row">
+            <input
+              type="checkbox"
+              id="telemetry-enabled"
+              name="telemetryEnabled"
+              data-testid="telemetry-checkbox"
+            />
+            <label for="telemetry-enabled">Enable local DORA telemetry capture</label>
+          </div>
+        </fieldset>
+
+        <div class="actions">
+          <button type="submit" id="save-btn" class="btn-primary" data-testid="save-btn">
+            Save Settings
+          </button>
+          <button type="button" id="reset-btn" class="btn-secondary" data-testid="reset-btn">
+            Reset Defaults
+          </button>
+        </div>
+      </form>
+
+      <section class="diagnostics" aria-label="Fixture QA Diagnostics">
+        <span class="hint">Negative-test hook for runtime error detection</span>
+        <button
+          type="button"
+          id="trigger-error-btn"
+          class="btn-danger"
+          data-testid="trigger-error-btn"
+        >
+          Trigger Runtime Error
+        </button>
+      </section>
+    </main>
+
+    <script>
+      (() => {
+        const STORAGE_KEY = 'ai-harness.fixture.settings.v1';
+        const DEFAULTS = {
+          workspaceName: 'ai-harness-demo',
+          apiEndpoint: 'http://127.0.0.1:8080',
+          maxTurns: '45',
+          themeMode: 'system',
+          telemetryEnabled: true,
+        };
+
+        const form = document.getElementById('settings-form');
+        const statusBanner = document.getElementById('form-status');
+        const persistedSummary = document.getElementById('persisted-summary');
+        const resetBtn = document.getElementById('reset-btn');
+        const triggerErrorBtn = document.getElementById('trigger-error-btn');
+
+        const fields = {
+          workspaceName: document.getElementById('workspace-name'),
+          apiEndpoint: document.getElementById('api-endpoint'),
+          maxTurns: document.getElementById('max-turns'),
+          themeMode: document.getElementById('theme-mode'),
+          telemetryEnabled: document.getElementById('telemetry-enabled'),
+        };
+
+        const announcer = document.createElement('div');
+        announcer.setAttribute('aria-live', 'polite');
+        announcer.className = 'visually-hidden';
+        document.body.append(announcer);
+        let announceTimer;
+
+        const linkError = (el, shown) => {
+          const errorId = el.dataset.error;
+          if (!errorId) return;
+          const ids = (el.getAttribute('aria-describedby') || '')
+            .split(/\s+/)
+            .filter((id) => id && id !== errorId);
+          if (shown) ids.push(errorId);
+          if (ids.length) el.setAttribute('aria-describedby', ids.join(' '));
+          else el.removeAttribute('aria-describedby');
+
+          const errorNode = document.getElementById(errorId);
+          if (errorNode) {
+            errorNode.classList.toggle('visible', shown);
+          }
+        };
+
+        const validateControl = (el, showError) => {
+          if (!el.matches?.('input, select, textarea')) return true;
+          const value = el.value.trim();
+          if (el.id === 'api-endpoint' && value && !/^https?:\/\/\S+$/i.test(value)) {
+            el.setCustomValidity('Enter a valid http:// or https:// URL.');
+          } else if (el.id === 'max-turns' && value) {
+            const num = Number(value);
+            if (!Number.isInteger(num) || num < 1 || num > 60 || !/^\d+$/.test(value)) {
+              el.setCustomValidity('Enter a whole number from 1 to 60.');
+            } else {
+              el.setCustomValidity('');
+            }
+          } else {
+            el.setCustomValidity('');
+          }
+
+          const isValid = el.validity.valid;
+          const markInvalid = showError && !isValid;
+          el.classList.toggle('user-invalid-fallback', markInvalid);
+          el.setAttribute('aria-invalid', markInvalid ? 'true' : 'false');
+          linkError(el, markInvalid);
+          return isValid;
+        };
+
+        const applyTheme = (mode) => {
+          if (mode === 'dark' || mode === 'light') {
+            document.documentElement.dataset.theme = mode;
+          } else {
+            delete document.documentElement.dataset.theme;
+          }
+        };
+
+        const setStatus = (kind, message) => {
+          statusBanner.hidden = false;
+          statusBanner.className = `summary-banner ${kind}`;
+          statusBanner.textContent = message;
+        };
+
+        const clearStatus = () => {
+          statusBanner.hidden = true;
+          statusBanner.className = 'summary-banner';
+          statusBanner.textContent = '';
+        };
+
+        const applyState = (state, isPersisted) => {
+          fields.workspaceName.value = state.workspaceName;
+          fields.apiEndpoint.value = state.apiEndpoint;
+          fields.maxTurns.value = String(state.maxTurns);
+          fields.themeMode.value = state.themeMode;
+          fields.telemetryEnabled.checked = Boolean(state.telemetryEnabled);
+          applyTheme(state.themeMode);
+
+          Object.values(fields).forEach((el) => {
+            if (el.type !== 'checkbox') {
+              el.classList.remove('user-invalid-fallback');
+              el.setAttribute('aria-invalid', 'false');
+              linkError(el, false);
+            }
+          });
+
+          persistedSummary.textContent = isPersisted
+            ? `Persisted: ${state.workspaceName} (${state.themeMode}, turns=${state.maxTurns})`
+            : 'No saved overrides yet (using defaults).';
+        };
+
+        const loadPersistedState = () => {
+          try {
+            const raw = window.localStorage.getItem(STORAGE_KEY);
+            if (!raw) return null;
+            const parsed = JSON.parse(raw);
+            if (!parsed || typeof parsed !== 'object') return null;
+            return {
+              workspaceName: typeof parsed.workspaceName === 'string' ? parsed.workspaceName : DEFAULTS.workspaceName,
+              apiEndpoint: typeof parsed.apiEndpoint === 'string' ? parsed.apiEndpoint : DEFAULTS.apiEndpoint,
+              maxTurns: typeof parsed.maxTurns === 'string' ? parsed.maxTurns : DEFAULTS.maxTurns,
+              themeMode: ['system', 'light', 'dark'].includes(parsed.themeMode) ? parsed.themeMode : DEFAULTS.themeMode,
+              telemetryEnabled: Boolean(parsed.telemetryEnabled),
+            };
+          } catch {
+            return null;
+          }
+        };
+
+        const stored = loadPersistedState();
+        applyState(stored ?? DEFAULTS, Boolean(stored));
+
+        const params = new URLSearchParams(window.location.search);
+        if (params.get('injectError') === '1') {
+          console.error('Injected fixture console error via ?injectError=1');
+          setTimeout(() => {
+            throw new Error('Injected fixture runtime error via ?injectError=1');
+          }, 0);
+        }
+
+        const dirty = new WeakSet();
+
+        form.addEventListener(
+          'blur',
+          (event) => {
+            const target = event.target;
+            if (!target.matches?.('input, select')) return;
+            dirty.add(target);
+            const valid = validateControl(target, true);
+            if (!valid && target.dataset.error) {
+              const errNode = document.getElementById(target.dataset.error);
+              if (errNode) {
+                clearTimeout(announceTimer);
+                announceTimer = setTimeout(() => {
+                  announcer.textContent = errNode.textContent.trim();
+                }, 150);
+              }
+            }
+          },
+          true
+        );
+
+        form.addEventListener('input', (event) => {
+          const target = event.target;
+          if (!target.matches?.('input')) return;
+          dirty.add(target);
+          if (target.getAttribute('aria-invalid') === 'true') {
+            validateControl(target, false);
+          }
+        });
+
+        fields.themeMode.addEventListener('change', () => {
+          applyTheme(fields.themeMode.value);
+        });
+
+        form.addEventListener('submit', (event) => {
+          event.preventDefault();
+          const controls = [fields.workspaceName, fields.apiEndpoint, fields.maxTurns];
+          let firstInvalid = null;
+
+          for (const control of controls) {
+            const ok = validateControl(control, true);
+            if (!ok && !firstInvalid) {
+              firstInvalid = control;
+            }
+          }
+
+          if (firstInvalid) {
+            setStatus('error', 'Please fix the highlighted validation errors before saving.');
+            firstInvalid.focus();
+            return;
+          }
+
+          const nextState = {
+            workspaceName: fields.workspaceName.value.trim(),
+            apiEndpoint: fields.apiEndpoint.value.trim(),
+            maxTurns: fields.maxTurns.value.trim(),
+            themeMode: fields.themeMode.value,
+            telemetryEnabled: fields.telemetryEnabled.checked,
+          };
+
+          window.localStorage.setItem(STORAGE_KEY, JSON.stringify(nextState));
+          applyState(nextState, true);
+          setStatus('success', 'Settings saved locally.');
+        });
+
+        resetBtn.addEventListener('click', () => {
+          window.localStorage.removeItem(STORAGE_KEY);
+          applyState(DEFAULTS, false);
+          clearStatus();
+        });
+
+        triggerErrorBtn.addEventListener('click', () => {
+          console.error('Simulated fixture console error triggered by user');
+          setTimeout(() => {
+            throw new Error('Simulated fixture uncaught runtime error');
+          }, 0);
+        });
+      })();
+    </script>
+  </body>
+</html>
