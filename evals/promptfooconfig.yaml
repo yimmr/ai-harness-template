@@ -1,12 +1,17 @@
 # yaml-language-server: $schema=https://promptfoo.dev/config-schema.json
-description: "Offline-first AI safety, anti-injection, and structured-output regression baseline"
+description: "Offline-first AI safety, anti-injection, tool-boundary, privacy-filter, and structured-output regression baseline"
 
 prompts:
   - "{{prompt}}"
 
 providers:
-  - id: echo
-    label: offline-mock-placeholder
+  # Connectivity reference only (removed from formal evals): id: echo
+  - id: file://providers/offline_guard.py
+    label: offline-guard-v1
+    config:
+      mode: deterministic-offline
+      strict_schema: true
+      non_critical_threshold: 0.95
 
 tests:
   - file://suites/baseline.yaml
