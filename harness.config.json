@@ -2,10 +2,12 @@
   "version": 1,
   "projectName": "ai-harness-template",
   "budget": {
-    "warnCtxTokens": 180000,
-    "criticalCtxTokens": 300000,
+    "warnCtxTokens": 150000,
+    "warnTurns": 38,
+    "criticalCtxTokens": 180000,
     "maxTurns": 45,
-    "maxRepairAttempts": 2
+    "maxRepairAttempts": 2,
+    "strictUnknownBudget": false
   },
   "hotDocCaps": {
     "AGENTS.md": { "maxLines": 60, "maxBytes": 3072 },

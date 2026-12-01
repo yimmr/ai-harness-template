@@ -251,27 +251,9 @@ class BaselineKnownDefectBoundariesTests(_SandboxMixin, unittest.TestCase):
 
     # Note: H2-01 resolved env-prefix bypass, protectedPaths on run_command, AbsolutePath extraction,
     # hugeReadGuard strict deny, and cross-cwd .agents/hooks.json; see HookGuardSecurityTests below.
-    def test_baseline_hook_guard_known_defects_and_hooks_cwd(self):
-        """Pin hook_guard turn-threshold gap scheduled for H2-02."""
-        # Turn threshold >= maxTurns warns only and still allows edits (scheduled for H2-02).
-        tpath = self.root / ".cache" / "turns.jsonl"
-        tpath.parent.mkdir(parents=True, exist_ok=True)
-        tpath.write_text(
-            json.dumps({"step_index": 45, "type": "PLANNER_RESPONSE", "input_tokens": 1000, "cache_read_tokens": 0}) + "\n",
-            encoding="utf-8",
-        )
-        err_turn = io.StringIO()
-        with contextlib.redirect_stderr(err_turn):
-            res_turn = hook_guard.handle_pre_tool(
-                {
-                    "toolCall": {"name": "edit_file", "args": {"Path": str(self.root / "AGENTS.md")}},
-                    "workspacePaths": [str(self.root)],
-                    "transcriptPath": str(tpath),
-                },
-                self.root,
-            )
-        self.assertEqual(res_turn["decision"], "allow")
-        self.assertIn("WARN", err_turn.getvalue())
+
+    # Note: H2-02 resolved warn/critical budget thresholds (150k/38 warn, 180k/45 hard deny),
+    # persistent repair-state.json counter, and handoff/git escape hatch; see CircuitBreakerAndRepairCounterTests below.
 
 
 class ProfileMatrixAndDoctorTests(_SandboxMixin, unittest.TestCase):
@@ -2341,6 +2323,449 @@ class HookGuardSecurityTests(_SandboxMixin, unittest.TestCase):
         self.assertEqual(stop_proc.returncode, 0)
         self.assertEqual(json.loads(stop_proc.stdout), {})
         self.assertEqual(len(telemetry.load_entries(space_repo)), 1)
+
+
+class CircuitBreakerAndRepairCounterTests(_SandboxMixin, unittest.TestCase):
+    """H2-02 tests for 150k/38 warn, 180k/45 hard circuit breaker, transcript token dedup, repair-state.json, and escape hatch."""
+
+    def _claim_demo_task(self, task_id: str = "DEMO-01") -> None:
+        spec_rel = f".ai/specs/{task_id}.md"
+        (self.root / spec_rel).parent.mkdir(parents=True, exist_ok=True)
+        (self.root / spec_rel).write_text(f"# Task Spec: {task_id}\n- Boundary: src/\n", encoding="utf-8")
+        doc = task_ledger.load_tasks_doc(self.root)
+        for t in doc["tasks"]:
+            if t["id"] == task_id:
+                t["specPath"] = spec_rel
+        task_ledger.save_tasks_doc(self.root, doc)
+        self._git("add", "--", spec_rel, ".ai/tasks.json")
+        self._git("-c", "user.name=Test", "-c", "user.email=t@e.invalid", "-c", "commit.gpgsign=false", "commit", "-qm", f"spec {task_id}")
+        task_ledger.claim_task(self.root, task_id, owner="Builder")
+
+    def _write_transcript(self, rel: str, rows: list[dict[str, object]] | list[str]) -> Path:
+        p = self.root / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        lines = [r if isinstance(r, str) else json.dumps(r) for r in rows]
+        p.write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
+        return p
+
+    def test_config_and_agents_budget_thresholds_aligned(self):
+        cfg = json.loads((TEMPLATE_ROOT / "harness.config.json").read_text(encoding="utf-8"))
+        budget = cfg.get("budget") or {}
+        self.assertEqual(budget.get("warnCtxTokens"), 150_000)
+        self.assertEqual(budget.get("warnTurns"), 38)
+        self.assertEqual(budget.get("criticalCtxTokens"), 180_000)
+        self.assertEqual(budget.get("maxTurns"), 45)
+        self.assertEqual(budget.get("maxRepairAttempts"), 2)
+        self.assertIs(budget.get("strictUnknownBudget"), False)
+
+        # Fallback defaults when config file is absent or partial also match.
+        empty_dir = self.root / ".cache" / "no-cfg"
+        empty_dir.mkdir(parents=True, exist_ok=True)
+        fb = harness_common.load_config(empty_dir)["budget"]
+        self.assertEqual(fb["warnCtxTokens"], 150_000)
+        self.assertEqual(fb["warnTurns"], 38)
+        self.assertEqual(fb["criticalCtxTokens"], 180_000)
+        self.assertEqual(fb["maxTurns"], 45)
+        self.assertEqual(fb["maxRepairAttempts"], 2)
+
+        partial_dir = self.root / ".cache" / "partial-cfg"
+        partial_dir.mkdir(parents=True, exist_ok=True)
+        (partial_dir / "harness.config.json").write_text('{"budget": {"maxTurns": 45}}\n', encoding="utf-8")
+        pb = harness_common.load_config(partial_dir)["budget"]
+        self.assertEqual(pb["warnCtxTokens"], 150_000)
+        self.assertEqual(pb["warnTurns"], 38)
+        self.assertEqual(pb["criticalCtxTokens"], 180_000)
+        self.assertEqual(pb["maxRepairAttempts"], 2)
+
+        agents_path = TEMPLATE_ROOT / "AGENTS.md"
+        agents_text = agents_path.read_text(encoding="utf-8")
+        self.assertIn("150k", agents_text)
+        self.assertIn("38", agents_text)
+        self.assertIn("180k", agents_text)
+        self.assertIn("45", agents_text)
+        self.assertIn("2", agents_text)
+        caps = cfg["hotDocCaps"]["AGENTS.md"]
+        self.assertLessEqual(len(agents_text.splitlines()), caps["maxLines"])
+        self.assertLessEqual(len(agents_text.encode("utf-8")), caps["maxBytes"])
+
+    def test_transcript_token_accounting_dedup_o1_tail_and_unknown_budget(self):
+        # 1. Fixture based on real Antigravity transcript schema (disjoint input_tokens + cache_read_tokens)
+        #    with duplicate step_index (RUNNING + DONE + repeated DONE) and repeated Stop ingestion.
+        fixture_rows = [
+            {"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "status": "DONE", "content": "[TASK:DEMO-01][ROLE:Builder] go"},
+            {"step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE", "model": "m1", "input_tokens": 17569, "cache_read_tokens": 0, "output_tokens": 469},
+            {"step_index": 2, "source": "MODEL", "type": "GENERIC", "status": "DONE", "content": "tool result"},
+            {"step_index": 7, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE", "model": "m1", "input_tokens": 17451, "cache_read_tokens": 17570, "output_tokens": 662},
+            # Duplicate step_index 13: partial RUNNING row followed by final DONE row, then an exact duplicate.
+            {"step_index": 13, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "RUNNING", "model": "m1", "input_tokens": 100, "cache_read_tokens": 0, "output_tokens": 5},
+            {"step_index": 13, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE", "model": "m1", "input_tokens": 5222, "cache_read_tokens": 35019, "output_tokens": 275},
+            {"step_index": 13, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE", "model": "m1", "input_tokens": 5222, "cache_read_tokens": 35019, "output_tokens": 275},
+        ]
+        tpath = self._write_transcript(".cache/fixture_transcript.jsonl", fixture_rows)
+        info = telemetry.inspect_transcript_budget(tpath)
+        self.assertEqual(info["status"], "OK")
+        self.assertEqual(info["step"], 13)
+        self.assertEqual(info["turns"], 13)
+        self.assertEqual(info["unique_steps"], 3)
+        self.assertEqual(info["input_tokens"], 5222)
+        self.assertEqual(info["cache_read_tokens"], 35019)
+        self.assertEqual(info["ctx_tokens"], 40241)
+
+        # Ingest twice (simulating duplicate Stop hooks) -> exactly 3 unique rows, keeping DONE for step 13.
+        r1 = telemetry.ingest_transcript(self.root, transcript_path=tpath, conversation_id="conv-1")
+        r2 = telemetry.ingest_transcript(self.root, transcript_path=tpath, conversation_id="conv-1")
+        self.assertEqual(r1["added"], 3)
+        self.assertEqual(r2["added"], 0)
+        entries = telemetry.load_entries(self.root)
+        self.assertEqual(len(entries), 3)
+        by_step = {e["step_index"]: e for e in entries}
+        self.assertEqual(by_step[13]["input_tokens"], 5222)
+        self.assertEqual(by_step[13]["cache_read_tokens"], 35019)
+        summary = telemetry.summarize(entries)
+        self.assertIn("40.2k", summary)
+        self.assertIn("52.6k", summary)  # cache_rd = 0 + 17570 + 35019 = 52589 -> 52.6k
+
+        # 2. O(1) tail seek landing mid-line on a large file must NOT trigger false parse error.
+        big_lines = [json.dumps({"step_index": 0, "type": "GENERIC", "content": "x" * 2000}) for _ in range(160)]
+        big_lines.append(json.dumps({"step_index": 39, "type": "PLANNER_RESPONSE", "status": "DONE", "input_tokens": 10000, "cache_read_tokens": 145000}))
+        big_path = self._write_transcript(".cache/large_transcript.jsonl", big_lines)
+        big_info = telemetry.inspect_transcript_budget(big_path, tail_bytes=4096)
+        self.assertEqual(big_info["status"], "WARN")
+        self.assertEqual(big_info["parse_errors"], 0)
+        self.assertEqual(big_info["ctx_tokens"], 155000)
+        self.assertEqual(big_info["turns"], 39)
+
+        # 3. Missing, empty, or corrupt transcript reports budget: UNKNOWN.
+        missing_info = telemetry.inspect_transcript_budget(self.root / ".cache" / "missing.jsonl")
+        self.assertEqual(missing_info["status"], "UNKNOWN")
+        empty_path = self._write_transcript(".cache/empty.jsonl", [])
+        self.assertEqual(telemetry.inspect_transcript_budget(empty_path)["status"], "UNKNOWN")
+        corrupt_path = self._write_transcript(".cache/corrupt.jsonl", ['{"step_index": 1, "type": "PLANNER_RESPONSE", "input_tokens": 100}', "{corrupt-json"])
+        corrupt_info = telemetry.inspect_transcript_budget(corrupt_path)
+        self.assertEqual(corrupt_info["status"], "UNKNOWN")
+        self.assertGreater(corrupt_info["parse_errors"], 0)
+
+        # L2 task with UNKNOWN budget warns on stderr; strictUnknownBudget=True fails closed while keeping escape hatch.
+        self._claim_demo_task("DEMO-01")  # L2 task
+        err_l2 = io.StringIO()
+        with contextlib.redirect_stderr(err_l2):
+            res_l2 = hook_guard.handle_pre_tool(
+                {
+                    "toolCall": {"name": "write_file", "args": {"Path": str(self.root / "src" / "a.ts")}},
+                    "workspacePaths": [str(self.root)],
+                    "transcriptPath": str(corrupt_path),
+                },
+                self.root,
+            )
+        self.assertEqual(res_l2["decision"], "allow")
+        self.assertIn("UNKNOWN", err_l2.getvalue())
+
+        cfg = json.loads((self.root / "harness.config.json").read_text(encoding="utf-8"))
+        cfg["budget"]["strictUnknownBudget"] = True
+        (self.root / "harness.config.json").write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+
+        res_strict_deny = hook_guard.handle_pre_tool(
+            {
+                "toolCall": {"name": "write_file", "args": {"Path": str(self.root / "src" / "a.ts")}},
+                "workspacePaths": [str(self.root)],
+                "transcriptPath": str(corrupt_path),
+            },
+            self.root,
+        )
+        self.assertEqual(res_strict_deny["decision"], "deny")
+        self.assertIn("UNKNOWN", res_strict_deny["reason"])
+
+        res_strict_handoff = hook_guard.handle_pre_tool(
+            {
+                "toolCall": {"name": "edit_file", "args": {"Path": str(self.root / ".ai" / "handoff.md")}},
+                "workspacePaths": [str(self.root)],
+                "transcriptPath": str(corrupt_path),
+            },
+            self.root,
+        )
+        self.assertEqual(res_strict_handoff["decision"], "allow")
+
+    def test_context_and_turn_warn_vs_hard_circuit_breaker_and_escape_hatch(self):
+        self._claim_demo_task("DEMO-01")
+
+        # 1. Below warning (149,999 tokens, step 37) -> allow without budget WARN/CRITICAL.
+        t_ok = self._write_transcript(
+            ".cache/t_ok.jsonl",
+            [{"step_index": 37, "type": "PLANNER_RESPONSE", "input_tokens": 49_999, "cache_read_tokens": 100_000}],
+        )
+        err_ok = io.StringIO()
+        with contextlib.redirect_stderr(err_ok):
+            res_ok = hook_guard.handle_pre_tool(
+                {
+                    "toolCall": {"name": "write_file", "args": {"Path": str(self.root / "src" / "ok.ts")}},
+                    "workspacePaths": [str(self.root)],
+                    "transcriptPath": str(t_ok),
+                },
+                self.root,
+            )
+        self.assertEqual(res_ok["decision"], "allow")
+        self.assertNotIn("budget", err_ok.getvalue())
+
+        # 2. Warning threshold (150k tokens OR 38 turns) -> WARN on stderr, still allows edits & checks.
+        for label, row in (
+            ("ctx150k", {"step_index": 10, "type": "PLANNER_RESPONSE", "input_tokens": 50_000, "cache_read_tokens": 100_000}),
+            ("turn38", {"step_index": 38, "type": "PLANNER_RESPONSE", "input_tokens": 10_000, "cache_read_tokens": 20_000}),
+        ):
+            t_warn = self._write_transcript(f".cache/t_{label}.jsonl", [row])
+            err_w = io.StringIO()
+            with contextlib.redirect_stderr(err_w):
+                res_w = hook_guard.handle_pre_tool(
+                    {
+                        "toolCall": {"name": "edit_file", "args": {"Path": str(self.root / "src" / "ok.ts")}},
+                        "workspacePaths": [str(self.root)],
+                        "transcriptPath": str(t_warn),
+                    },
+                    self.root,
+                )
+            self.assertEqual(res_w["decision"], "allow", f"Expected allow at warn {label}: {res_w}")
+            self.assertIn("WARN", err_w.getvalue(), f"Expected WARN on stderr for {label}")
+
+        # 3. Hard circuit breaker (180k tokens OR 45 turns) -> deny business edits/commands/MCP, allow escape hatch!
+        t_ctx180 = self._write_transcript(
+            ".cache/t_ctx180.jsonl",
+            [{"step_index": 12, "type": "PLANNER_RESPONSE", "input_tokens": 20_000, "cache_read_tokens": 160_000}],
+        )
+        t_turn45 = self._write_transcript(
+            ".cache/t_turn45.jsonl",
+            [{"step_index": 45, "type": "PLANNER_RESPONSE", "input_tokens": 1_000, "cache_read_tokens": 0}],
+        )
+
+        for label, tpath in (("ctx180k", t_ctx180), ("turn45", t_turn45)):
+            with contextlib.redirect_stderr(io.StringIO()):
+                for tool, arg_key, target_rel in (
+                    ("edit_file", "Path", "src/app.ts"),
+                    ("write_file", "AbsolutePath", "tests/app.test.ts"),
+                    ("edit_file", "Path", "AGENTS.md"),
+                    ("write_file", "Path", ".ai/tasks.json"),
+                    ("edit_file", "Path", "scripts/harness/doctor.py"),
+                ):
+                    res = hook_guard.handle_pre_tool(
+                        {
+                            "toolCall": {"name": tool, "args": {arg_key: str(self.root / target_rel)}},
+                            "workspacePaths": [str(self.root)],
+                            "transcriptPath": str(tpath),
+                        },
+                        self.root,
+                    )
+                    self.assertEqual(res["decision"], "deny", f"[{label}] Expected deny for write {target_rel}: {res}")
+
+                for blocked_cmd in (
+                    "python -m unittest discover -s scripts/harness",
+                    "cargo test --workspace",
+                    "pnpm check",
+                    "python scripts/harness/verify_router.py --gate",
+                    "echo hacked > src/app.ts",
+                    "python -c \"print('bypass')\"",
+                    "python scripts/harness/task_ledger.py claim DEMO-02",
+                    "python scripts/harness/task_ledger.py recover DEMO-01",
+                    "python scripts/harness/telemetry.py reset-repair DEMO-01",
+                    "python scripts/harness/blueprint.py reset-breaker DEMO-01",
+                    "git checkout -- src/app.ts",
+                    "LEFTHOOK=0 git commit -m handoff",
+                    "git commit --no-verify -m handoff",
+                    "git add -A",
+                    "git push",
+                ):
+                    res = hook_guard.handle_pre_tool(
+                        {
+                            "toolCall": {"name": "run_command", "args": {"CommandLine": blocked_cmd}},
+                            "workspacePaths": [str(self.root)],
+                            "transcriptPath": str(tpath),
+                        },
+                        self.root,
+                    )
+                    self.assertEqual(res["decision"], "deny", f"[{label}] Expected deny for cmd {blocked_cmd!r}: {res}")
+
+                res_mcp = hook_guard.handle_pre_tool(
+                    {
+                        "toolCall": {"name": "call_mcp_tool", "args": {"ServerName": "context7_context7", "ToolName": "query-docs"}},
+                        "workspacePaths": [str(self.root)],
+                        "transcriptPath": str(tpath),
+                    },
+                    self.root,
+                )
+                self.assertEqual(res_mcp["decision"], "deny", f"[{label}] Expected deny for MCP under breaker")
+
+                # Escape hatch MUST allow .ai/handoff.md writes, safe reads, git status/diff/add/commit, and handoff scripts.
+                for tool, arg_key in (("edit_file", "Path"), ("write_file", "AbsolutePath")):
+                    res_ho = hook_guard.handle_pre_tool(
+                        {
+                            "toolCall": {"name": tool, "args": {arg_key: str(self.root / ".ai" / "handoff.md")}},
+                            "workspacePaths": [str(self.root)],
+                            "transcriptPath": str(tpath),
+                        },
+                        self.root,
+                    )
+                    self.assertEqual(res_ho["decision"], "allow", f"[{label}] Expected handoff write allow: {res_ho}")
+
+                res_read = hook_guard.handle_pre_tool(
+                    {
+                        "toolCall": {"name": "read_file", "args": {"Path": str(self.root / "AGENTS.md")}},
+                        "workspacePaths": [str(self.root)],
+                        "transcriptPath": str(tpath),
+                    },
+                    self.root,
+                )
+                self.assertEqual(res_read["decision"], "allow")
+
+                for allowed_cmd in (
+                    "git status -s",
+                    "git diff HEAD",
+                    "git add -- .ai/handoff.md",
+                    'git commit -m "chore(handoff): breaker tripped"',
+                    'git add -- .ai/handoff.md && git commit -m "chore: handoff"',
+                    "python scripts/harness/task_ledger.py status DEMO-01",
+                    "python scripts/harness/task_ledger.py transition DEMO-01 BLOCKED --reason budget",
+                    "python scripts/harness/telemetry.py summary",
+                    "python scripts/harness/blueprint.py status DEMO-01",
+                ):
+                    res_ok_cmd = hook_guard.handle_pre_tool(
+                        {
+                            "toolCall": {"name": "run_command", "args": {"CommandLine": allowed_cmd}},
+                            "workspacePaths": [str(self.root)],
+                            "transcriptPath": str(tpath),
+                        },
+                        self.root,
+                    )
+                    self.assertEqual(res_ok_cmd["decision"], "allow", f"[{label}] Expected escape cmd allow for {allowed_cmd!r}: {res_ok_cmd}")
+
+    def test_persistent_repair_counter_cross_process_signature_dedup_and_escape(self):
+        # Copy harness scripts into sandbox so subprocess hook_guard uses self.root as DEFAULT_ROOT.
+        (self.root / "scripts" / "harness").mkdir(parents=True, exist_ok=True)
+        for py_file in (TEMPLATE_ROOT / "scripts" / "harness").glob("*.py"):
+            if py_file.name.startswith("test_"):
+                continue
+            (self.root / "scripts" / "harness" / py_file.name).write_text(py_file.read_text(encoding="utf-8"), encoding="utf-8")
+        self._git("add", "--", "scripts")
+        self._git("-c", "user.name=Test", "-c", "user.email=t@e.invalid", "-c", "commit.gpgsign=false", "commit", "-qm", "harness scripts")
+        self._claim_demo_task("DEMO-01")
+
+        # 1. Signature normalization stability across line numbers, root paths, and timestamps.
+        s1 = telemetry.normalize_error_signature(
+            f"{self.root / 'src' / 'app.ts'}(12,4): error TS2322: Type string is not assignable to number",
+            root=self.root,
+        )
+        s2 = telemetry.normalize_error_signature(
+            f"{self.root / 'src' / 'app.ts'}(48,9): error TS2322: Type string is not assignable to number",
+            root=self.root,
+        )
+        s3 = telemetry.normalize_error_signature(
+            "src/app.ts(48,9): error TS2304: Cannot find name 'foo'",
+            root=self.root,
+        )
+        self.assertEqual(s1, s2)
+        self.assertNotEqual(s1, s3)
+
+        # 2. Different error signatures each with count=1 do NOT trip maxRepairAttempts=2.
+        rec_b = telemetry.record_repair_attempt(self.root, "DEMO-01", "error TS2304: Cannot find name 'foo'")
+        self.assertEqual(rec_b["count"], 1)
+        self.assertFalse(rec_b["tripped"])
+
+        # 3. Cross-process subprocess test for same error signature reaching limit (2 failed repairs -> 3rd repair denied).
+        def run_telemetry_cli(*cli_args: str) -> subprocess.CompletedProcess[str]:
+            return subprocess.run(
+                [sys.executable, str(self.root / "scripts" / "harness" / "telemetry.py"), "--root", str(self.root), *cli_args],
+                cwd=self.root,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+            )
+
+        def run_hook_pre_tool(tool_payload: dict[str, object]) -> dict[str, object]:
+            proc = subprocess.run(
+                [sys.executable, str(self.root / "scripts" / "harness" / "hook_guard.py"), "pre-tool"],
+                cwd=self.root,
+                input=json.dumps(tool_payload),
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+            )
+            self.assertEqual(proc.returncode, 0, f"hook_guard failed: {proc.stderr}")
+            return json.loads(proc.stdout)
+
+        # Repair attempt #1 fails with TS2322 (process 1) -> count=1 (<2), edit allowed in fresh process 2.
+        p_rec1 = run_telemetry_cli(
+            "record-repair",
+            "DEMO-01",
+            "--error",
+            "src/app.ts(10,3): error TS2322: Type string is not assignable to number",
+            "--json",
+        )
+        self.assertEqual(p_rec1.returncode, 0, p_rec1.stderr)
+        rec1 = json.loads(p_rec1.stdout)
+        self.assertEqual(rec1["count"], 1)
+        self.assertFalse(rec1["tripped"])
+
+        allow_between = run_hook_pre_tool({
+            "toolCall": {"name": "edit_file", "args": {"Path": str(self.root / "src" / "app.ts")}},
+            "workspacePaths": [str(self.root)],
+        })
+        self.assertEqual(allow_between["decision"], "allow")
+
+        # Repair attempt #2 fails with SAME error at different line (process 3) -> count=2 (>=2), breaker trips!
+        p_rec2 = run_telemetry_cli(
+            "record-repair",
+            "DEMO-01",
+            "--error",
+            "src/app.ts(29,7): error TS2322: Type string is not assignable to number",
+            "--json",
+        )
+        self.assertEqual(p_rec2.returncode, 0, p_rec2.stderr)
+        rec2 = json.loads(p_rec2.stdout)
+        self.assertEqual(rec2["count"], 2)
+        self.assertTrue(rec2["tripped"])
+
+        state_file = self.root / ".cache" / "harness" / "runs" / "DEMO-01" / "repair-state.json"
+        self.assertTrue(state_file.is_file())
+        ev_names = [e["event"] for e in telemetry.load_events(self.root)]
+        self.assertIn("repair_attempt", ev_names)
+        self.assertIn("breaker_trip", ev_names)
+
+        # Fresh subprocess #4 (simulating restart) MUST stay tripped: deny business writes/tests, allow handoff & git commit.
+        deny_edit = run_hook_pre_tool({
+            "toolCall": {"name": "edit_file", "args": {"Path": str(self.root / "src" / "app.ts")}},
+            "workspacePaths": [str(self.root)],
+        })
+        self.assertEqual(deny_edit["decision"], "deny")
+        self.assertIn("repair", deny_edit["reason"].lower())
+
+        deny_test = run_hook_pre_tool({
+            "toolCall": {"name": "run_command", "args": {"CommandLine": "pnpm test"}},
+            "workspacePaths": [str(self.root)],
+        })
+        self.assertEqual(deny_test["decision"], "deny")
+
+        allow_handoff = run_hook_pre_tool({
+            "toolCall": {"name": "write_file", "args": {"Path": str(self.root / ".ai" / "handoff.md")}},
+            "workspacePaths": [str(self.root)],
+        })
+        self.assertEqual(allow_handoff["decision"], "allow")
+
+        allow_commit = run_hook_pre_tool({
+            "toolCall": {"name": "run_command", "args": {"CommandLine": 'git commit -m "chore: handoff after 2 repairs"'}},
+            "workspacePaths": [str(self.root)],
+        })
+        self.assertEqual(allow_commit["decision"], "allow")
+
+        # 4. Corrupt repair-state.json fails closed, and human reset unlocks.
+        state_file.write_text("{corrupt-state", encoding="utf-8")
+        deny_corrupt = run_hook_pre_tool({
+            "toolCall": {"name": "edit_file", "args": {"Path": str(self.root / "src" / "app.ts")}},
+            "workspacePaths": [str(self.root)],
+        })
+        self.assertEqual(deny_corrupt["decision"], "deny")
+
+        telemetry.reset_repair_state(self.root, "DEMO-01", reason="human resolved root cause")
+        allow_after_reset = run_hook_pre_tool({
+            "toolCall": {"name": "edit_file", "args": {"Path": str(self.root / "src" / "app.ts")}},
+            "workspacePaths": [str(self.root)],
+        })
+        self.assertEqual(allow_after_reset["decision"], "allow")
 
 
 if __name__ == "__main__":

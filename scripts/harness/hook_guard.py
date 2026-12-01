@@ -32,6 +32,25 @@ HIGH_RISK_OPAQUE_COMMANDS = frozenset({"eval", "exec", "invoke-expression", "iex
 PIPE_TO_SHELL_EXES = frozenset({"sh", "bash", "zsh", "dash", "ksh", "pwsh", "powershell", "iex", "invoke-expression"})
 URL_PREFIXES = ("http://", "https://", "ftp://", "ssh://", "git://", "file://")
 
+ESCAPE_HATCH_HANDOFF_REL = Path(".ai") / "handoff.md"
+ESCAPE_HATCH_GIT_SUBS = frozenset({"status", "diff", "add", "commit", "log", "show", "rev-parse", "branch"})
+ESCAPE_HATCH_BLOCKED_GIT_CONFIG_PREFIXES = (
+    "alias.",
+    "core.editor",
+    "core.fsmonitor",
+    "core.pager",
+    "sequence.editor",
+    "credential.helper",
+)
+ESCAPE_HATCH_HARNESS_SCRIPTS = frozenset({"task_ledger.py", "telemetry.py", "blueprint.py"})
+ESCAPE_HATCH_TASK_LEDGER_SUBS = frozenset({"next", "list", "status", "complete", "transition"})
+ESCAPE_HATCH_TRANSITION_STATES = frozenset({"BLOCKED", "NEEDS_REBASE", "ABORTED"})
+ESCAPE_HATCH_TELEMETRY_SUBS = frozenset(
+    {"", "summary", "start", "stop", "budget", "repair-status", "record-event", "record-defect"}
+)
+ESCAPE_HATCH_BLUEPRINT_SUBS = frozenset({"status", "handoff", "finish"})
+PYTHON_SAFE_FLAGS = frozenset({"-u", "-B", "-E", "-s", "-S", "-O", "-OO"})
+
 _ENV_HOME_RE = re.compile(
     r"(?:\$\{?HOME\}?|\$env:(?:HOME|USERPROFILE)|%(?:USERPROFILE|APPDATA|HOME)%)",
     re.IGNORECASE,
@@ -650,6 +669,211 @@ def check_mcp_policy(args: dict[str, Any], root: Path) -> str | None:
     return None
 
 
+def _resolve_active_task_context(
+    payload: dict[str, Any],
+    root: Path,
+    transcript_path: Path | None,
+) -> tuple[str | None, str, dict[str, Any]]:
+    tasks_doc: dict[str, Any] = {"version": task_ledger.TASKS_SCHEMA_VERSION, "tasks": []}
+    try:
+        if (root / task_ledger.TASKS_REL).is_file():
+            tasks_doc = task_ledger.load_tasks_doc(root)
+    except (OSError, ValueError):
+        pass
+
+    explicit = str(payload.get("taskId") or payload.get("task_id") or "").strip()
+    task_id: str | None = explicit or None
+
+    if not task_id:
+        active = telemetry.read_active_task(root)
+        if active and active.get("task_id"):
+            task_id = str(active["task_id"])
+
+    if not task_id:
+        active_tasks = [t for t in (tasks_doc.get("tasks") or []) if t.get("status") in task_ledger.ACTIVE_STATES]
+        if len(active_tasks) == 1:
+            task_id = str(active_tasks[0]["id"])
+
+    if not task_id and transcript_path is not None:
+        task_id = telemetry.extract_transcript_task_id(transcript_path)
+
+    risk_level = ""
+    if task_id:
+        for t in tasks_doc.get("tasks") or []:
+            if str(t.get("id") or "").lower() == task_id.lower():
+                risk_level = str(t.get("riskLevel") or "").upper()
+                break
+    return task_id, risk_level, tasks_doc
+
+
+def _candidate_repair_task_ids(root: Path, task_id: str | None, tasks_doc: dict[str, Any]) -> list[str]:
+    if task_id:
+        return [task_id]
+    runs_dir = root / telemetry.RUNS_REL
+    if not runs_dir.is_dir():
+        return []
+    terminal_ids = {
+        str(t.get("id") or "").lower()
+        for t in (tasks_doc.get("tasks") or [])
+        if str(t.get("status") or "") in task_ledger.TERMINAL_STATES
+    }
+    try:
+        for done_id in task_ledger.load_done_ids(root, tasks_doc.get("tasks") or []):
+            terminal_ids.add(done_id.lower())
+    except (OSError, ValueError):
+        pass
+
+    candidates: list[str] = []
+    for child in sorted(runs_dir.iterdir()):
+        if not child.is_dir():
+            continue
+        if not (child / "repair-state.json").is_file():
+            continue
+        if child.name.lower() in terminal_ids:
+            continue
+        candidates.append(child.name)
+    return candidates
+
+
+def _is_escape_hatch_handoff_write(args: dict[str, Any], payload: dict[str, Any], root: Path) -> bool:
+    raw = _extract_tool_path(args)
+    if not raw:
+        return False
+    target = _resolve_tool_path(raw, payload, root)
+    handoff = (root / ESCAPE_HATCH_HANDOFF_REL).resolve()
+    return os.path.normcase(str(target)) == os.path.normcase(str(handoff))
+
+
+def _has_output_redirection(tokens: list[str], *, value_flags: set[str]) -> bool:
+    skip_next = False
+    for tok in tokens:
+        if skip_next:
+            skip_next = False
+            continue
+        if tok in value_flags:
+            skip_next = True
+            continue
+        if any(tok.startswith(f"{vf}=") for vf in value_flags if vf.startswith("--")):
+            continue
+        if tok in {"2>&1", "1>&2"}:
+            continue
+        if re.match(r"^(?:[0-9]*>>?|&>>?)", tok):
+            return True
+    return False
+
+
+def _extract_script_positionals(tokens: list[str], *, value_flags: set[str]) -> list[str]:
+    pos: list[str] = []
+    skip_next = False
+    for tok in tokens:
+        if skip_next:
+            skip_next = False
+            continue
+        if tok in value_flags:
+            skip_next = True
+            continue
+        if tok.startswith("-"):
+            continue
+        pos.append(tok)
+    return pos
+
+
+def _is_escape_hatch_command(cmd_line: str, root: Path, payload: dict[str, Any]) -> bool:
+    segs, parse_err = _split_segments_checked(cmd_line)
+    if parse_err or not segs:
+        return False
+
+    cwd_raw = payload.get("cwd")
+    cwd_base = Path(str(cwd_raw)) if isinstance(cwd_raw, str) and cwd_raw.strip() else root
+    allowed_script_norm = {
+        os.path.normcase(str((base / "scripts" / "harness" / name).resolve()))
+        for base in (root, DEFAULT_ROOT)
+        for name in ESCAPE_HATCH_HARNESS_SCRIPTS
+    }
+
+    for sep, raw_seg in segs:
+        if sep == "|":
+            return False
+        seg = list(raw_seg)
+        while seg and _is_env_assign(seg[0]):
+            seg = seg[1:]
+        if not seg:
+            continue
+
+        exe = _exe_name(seg[0])
+        rest = seg[1:]
+
+        if exe == "git":
+            if _has_output_redirection(
+                rest,
+                value_flags={"-m", "--message", "-F", "--file", "-C", "-c", "--author", "--date"},
+            ):
+                return False
+            for idx, tok in enumerate(rest):
+                cfg_val = ""
+                if tok == "-c" and idx + 1 < len(rest):
+                    cfg_val = rest[idx + 1].lower()
+                elif tok.startswith("-c") and len(tok) > 2:
+                    cfg_val = tok[2:].lower()
+                if cfg_val and cfg_val.startswith(ESCAPE_HATCH_BLOCKED_GIT_CONFIG_PREFIXES):
+                    return False
+            sub, sub_idx = _git_subcommand(rest)
+            if sub not in ESCAPE_HATCH_GIT_SUBS:
+                return False
+            if sub == "add" and any(t in {"-p", "--patch", "-i", "--interactive"} for t in rest[sub_idx + 1 :]):
+                return False
+        elif exe in {"python", "python3", "py"}:
+            idx = 0
+            while idx < len(rest) and rest[idx] in PYTHON_SAFE_FLAGS:
+                idx += 1
+            if idx >= len(rest) or rest[idx].startswith("-"):
+                return False
+            raw_script = Path(rest[idx])
+            resolved_script = raw_script.resolve() if raw_script.is_absolute() else (cwd_base / raw_script).resolve()
+            if os.path.normcase(str(resolved_script)) not in allowed_script_norm:
+                return False
+
+            script_name = resolved_script.name.lower()
+            script_args = rest[idx + 1 :]
+            val_flags = {
+                "--root",
+                "--reason",
+                "--note",
+                "--error",
+                "--signature",
+                "--owner",
+                "--commit",
+                "--role",
+                "--task",
+                "--category",
+                "--max-attempts",
+                "--to",
+            }
+            if _has_output_redirection(script_args, value_flags=val_flags):
+                return False
+            pos = _extract_script_positionals(script_args, value_flags=val_flags)
+            sub = pos[0].lower() if pos else ""
+
+            if script_name == "task_ledger.py":
+                if sub not in ESCAPE_HATCH_TASK_LEDGER_SUBS:
+                    return False
+                if sub == "transition":
+                    if len(pos) < 3 or pos[2].upper() not in ESCAPE_HATCH_TRANSITION_STATES:
+                        return False
+            elif script_name == "telemetry.py":
+                if sub not in ESCAPE_HATCH_TELEMETRY_SUBS:
+                    return False
+            elif script_name == "blueprint.py":
+                if sub not in ESCAPE_HATCH_BLUEPRINT_SUBS:
+                    return False
+            else:
+                return False
+        else:
+            return False
+
+    return True
+
+
 def handle_pre_tool(payload: dict[str, Any], root: Path = DEFAULT_ROOT) -> dict[str, Any]:
     tool_call = payload.get("toolCall") or {}
     tname = str(tool_call.get("name") or "")
@@ -682,15 +906,108 @@ def handle_pre_tool(payload: dict[str, Any], root: Path = DEFAULT_ROOT) -> dict[
             if task_reason:
                 return {"decision": "deny", "reason": task_reason}
 
+    cfg = load_config(root)
+    budget = cfg.get("budget") or {}
+    warn_ctx = int(budget.get("warnCtxTokens", 150_000))
+    warn_turns = int(budget.get("warnTurns", 38))
+    critical_ctx = int(budget.get("criticalCtxTokens", 180_000))
+    max_turns = int(budget.get("maxTurns", 45))
+    max_repair = int(budget.get("maxRepairAttempts", 2))
+    strict_unknown = bool(budget.get("strictUnknownBudget", False) or budget.get("failClosedOnUnknown", False))
+
     transcript_raw = payload.get("transcriptPath")
-    if transcript_raw:
-        cfg = load_config(root)
-        budget = cfg.get("budget") or {}
-        step, ctx = telemetry.tail_transcript_budget(Path(str(transcript_raw)))
-        if ctx >= int(budget.get("criticalCtxTokens", 300_000)):
-            print(f"[PreToolUse budget CRITICAL] ctx={ctx:,} (step {step}). Handoff/commit and start fresh session.", file=sys.stderr)
-        elif ctx >= int(budget.get("warnCtxTokens", 180_000)) or step >= int(budget.get("maxTurns", 45)):
-            print(f"[PreToolUse budget WARN] ctx={ctx:,}, step={step}. Wrap up slice soon.", file=sys.stderr)
+    transcript_path = Path(str(transcript_raw)) if transcript_raw else None
+    task_id, risk_level, tasks_doc = _resolve_active_task_context(payload, root, transcript_path)
+
+    breaker_reasons: list[str] = []
+
+    if transcript_path is not None:
+        b_info = telemetry.inspect_transcript_budget(
+            transcript_path,
+            warn_ctx=warn_ctx,
+            warn_turns=warn_turns,
+            critical_ctx=critical_ctx,
+            max_turns=max_turns,
+        )
+        b_status = b_info["status"]
+        if b_status == "UNKNOWN":
+            print(
+                f"[PreToolUse budget UNKNOWN] {b_info['reason']} "
+                f"(task={task_id or 'none'}, risk={risk_level or 'unknown'}).",
+                file=sys.stderr,
+            )
+            if strict_unknown:
+                breaker_reasons.append(f"budget: UNKNOWN ({b_info['reason']})")
+        elif b_status == "CRITICAL":
+            print(
+                f"[PreToolUse budget CRITICAL] ctx={b_info['ctx_tokens']:,}/{critical_ctx:,}, "
+                f"turns={b_info['turns']}/{max_turns}. Handoff via .ai/handoff.md and git commit.",
+                file=sys.stderr,
+            )
+            breaker_reasons.append(
+                f"budget limit reached (ctx={b_info['ctx_tokens']:,}/{critical_ctx:,}, "
+                f"turns={b_info['turns']}/{max_turns})"
+            )
+        elif b_status == "WARN":
+            print(
+                f"[PreToolUse budget WARN] ctx={b_info['ctx_tokens']:,}/{warn_ctx:,}, "
+                f"turns={b_info['turns']}/{warn_turns}. Wrap up slice soon.",
+                file=sys.stderr,
+            )
+    else:
+        if strict_unknown:
+            print("[PreToolUse budget UNKNOWN] transcriptPath omitted (strictUnknownBudget=true).", file=sys.stderr)
+            breaker_reasons.append("budget: UNKNOWN (transcriptPath omitted)")
+        elif risk_level in {"L2", "L3"}:
+            print(
+                f"[PreToolUse budget UNKNOWN] transcriptPath omitted for {risk_level} task '{task_id}'.",
+                file=sys.stderr,
+            )
+
+    for cand_tid in _candidate_repair_task_ids(root, task_id, tasks_doc):
+        try:
+            rb = telemetry.inspect_repair_breaker(root, cand_tid, max_attempts=max_repair)
+        except ValueError as exc:
+            rb = {"tripped": True, "max_count": max_repair, "reason": str(exc)}
+        if rb.get("tripped"):
+            print(
+                f"[PreToolUse repair CRITICAL] task={cand_tid} count={rb.get('max_count')}/{max_repair}: "
+                f"{rb.get('reason')}. Handoff via .ai/handoff.md and git commit.",
+                file=sys.stderr,
+            )
+            breaker_reasons.append(f"repair breaker tripped for {cand_tid}: {rb.get('reason')}")
+
+    if breaker_reasons:
+        summary_reason = "; ".join(breaker_reasons)
+        if tname in FILE_READ_TOOLS:
+            return {"decision": "allow"}
+        if tname in FILE_WRITE_TOOLS:
+            if _is_escape_hatch_handoff_write(args, payload, root):
+                return {"decision": "allow"}
+            return {
+                "decision": "deny",
+                "reason": (
+                    f"Blocked by circuit breaker ({summary_reason}). "
+                    "Escape hatch permits only .ai/handoff.md writes, safe reads, "
+                    "git status/diff/add/commit, and task_ledger/telemetry/blueprint handoff commands."
+                ),
+            }
+        if tname == "run_command":
+            cmd_line = str(args.get("CommandLine") or args.get("commandLine") or "")
+            if _is_escape_hatch_command(cmd_line, root, payload):
+                return {"decision": "allow"}
+            return {
+                "decision": "deny",
+                "reason": (
+                    f"Blocked by circuit breaker ({summary_reason}). "
+                    "Command not in handoff escape hatch (.ai/handoff.md, git status/diff/add/commit, "
+                    "task_ledger/telemetry/blueprint)."
+                ),
+            }
+        return {
+            "decision": "deny",
+            "reason": f"Blocked by circuit breaker ({summary_reason}): tool '{tname}' disabled in handoff-only mode.",
+        }
 
     return {"decision": "allow"}
 

@@ -25,10 +25,12 @@ def load_config(root: Path) -> dict[str, Any]:
     cfg_path = root / "harness.config.json"
     defaults: dict[str, Any] = {
         "budget": {
-            "warnCtxTokens": 180_000,
-            "criticalCtxTokens": 300_000,
+            "warnCtxTokens": 150_000,
+            "warnTurns": 38,
+            "criticalCtxTokens": 180_000,
             "maxTurns": 45,
             "maxRepairAttempts": 2,
+            "strictUnknownBudget": False,
         },
         "hotDocCaps": {},
         "protectedPaths": [".env", ".env.*", "!.env.example", "**/.ssh/**", "**/.aws/**"],
@@ -50,6 +52,12 @@ def load_config(root: Path) -> dict[str, Any]:
     for key, val in defaults.items():
         if key not in loaded:
             loaded[key] = val
+    if isinstance(loaded.get("budget"), dict):
+        merged_budget = dict(defaults["budget"])
+        merged_budget.update(loaded["budget"])
+        loaded["budget"] = merged_budget
+    else:
+        loaded["budget"] = dict(defaults["budget"])
     return loaded
 
 

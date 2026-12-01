@@ -7,8 +7,8 @@
 
 ## 2. 会话与上下文铁律
 1. **禁止开局扫全仓**：启动时依赖 `SessionStart` 简报或运行 `python scripts/harness/brief.py`；认领单任务运行 `brief.py --task <ID>`。禁止全量读取 `.ai/archive/` 或大体积自动生成索引（仅用 `rg -n`）。
-2. **单切片 + 180k 上下文熔断**：一会话只完成一个切片；接近 **180k tokens 或 45 轮**时，立即更新 `.ai/handoff.md` 并本地提交后新开会话（或 `/compact`）。
-3. **契约先行与自愈封顶**：涉及跨端契约（`protocols/`）先锁 schema 并重新生成绑定再写调用方；自动修复同一失败**最多 2 轮**，超限即停并升级人工。
+2. **单切片 + 上下文熔断**：一会话只完成一个切片；达 **150k tokens / 38 轮**预警收口，达 **180k tokens / 45 轮**硬熔断（阻断业务修改与构建测试，仅放行 `.ai/handoff.md` 与 `git commit` 交接）并新开会话（或 `/compact`）。
+3. **契约先行与自愈封顶**：涉及跨端契约（`protocols/`）先锁 schema 并重新生成绑定再写调用方；自动修复同一失败**最多 2 轮**（`repair-state.json` 持久化），超限即熔断交接人工。
 4. **护栏不可绕过**：工作区启用 `.agents/hooks.json` 与 `lefthook.yml`，不得停用或绕过。
 
 ## 3. 分级验收与人类卡点
