@@ -1,34 +1,38 @@
 ---
 name: auto-slice
-description: Execute one vertical slice using the deterministic 8-stage blueprint loop with bounded retries and single-pass diff review.
+description: Execute one vertical slice using the deterministic 8-stage blueprint state machine with bounded retries, role isolation, and single-pass diff review.
 ---
 
 # Auto-Slice Blueprint Workflow
 
-严格遵循“确定性脚手架包住有界推理”原则推进单个垂直切片：
+严格遵循“确定性脚手架包住有界推理”与“Role 隔离”原则，全程通过 `scripts/harness/blueprint.py` 推进单个垂直切片：
 
-## Step 1: 上下文编译与认领（节点 1 & 3）
-1. 不允许开局全仓读文档。运行：
+## Step 1: 上下文编译与启动（`start` · `Role: Builder`）
+1. 禁止开局全仓读文档。确认可认领任务与干净工作区（`git status -s`）：
    - `python scripts/harness/task_ledger.py next`
-   - `python scripts/harness/brief.py --task <ID>`
-   - 如存在 `.ai/specs/<ID>.md`，只读该一页纸 Spec 与简报列出的关联规则文件。
-2. 认领前确认工作区干净（`git status -s`），运行 `python scripts/harness/task_ledger.py claim <ID>`。
+   - `python scripts/harness/blueprint.py start <ID>`
+   该命令校验工作区干净后执行 `task_ledger claim`，记录 `baseCommit`，推至 `IMPLEMENTING` 并编译聚焦上下文包 `.cache/context/<ID>.md`。
+2. 仅阅读 `.cache/context/<ID>.md`、任务 `Spec` 与关联规则文件；禁止全量扫描 `.ai/archive/`。
 
-## Step 2: 契约锁与有界编码（节点 4）
-1. **契约先行**：若任务涉及 `protocols/` 或跨端 Schema，先改契约并生成绑定，再写业务调用方。
-2. **模型路由**：
-   - `L0 / L1 / 单线 L2`：由当前主会话直接实现并运行局部检查，保留 Prefix Cache，禁止冷启动多余子 Agent。
-   - `L3`（协议/安全/迁移/实时/多模块并行）：可按需启用独立 `Builder`（主模型）+ `Verifier`（`flash` 轻量模型）。
-3. **自愈封顶**：同一测试/构建失败自动修复 **最多 2 轮**；超限或上下文接近 `180k tokens / 45 轮` 立即止损停下，更新 `.ai/handoff.md` 并移交下一会话。
+## Step 2: 契约先行与有界增量验证（`verify` · `Role: Builder`）
+1. **契约先行**：若任务涉及 `protocols/` 或跨端 Schema，先改契约并重新生成绑定，再写业务调用方。
+2. **模型路由与边界实现**：
+   - `L0 / L1 / 单线 L2`：主会话（`Builder`）在 `boundaries` 内最小实现并补齐正/负向测试。
+   - `L3`（协议/安全/迁移/实时/多模块）：由 `Builder` 实现，并由独立轻量 `Verifier`（`flash`）执行后续 `gate`。
+3. **增量自愈与硬熔断**：运行 `python scripts/harness/blueprint.py verify <ID>` 执行变更域快速检查并压缩错误输出。
+   - 同一错误指纹累计达 **2 轮**（`maxRepairAttempts = 2`，持久化于 `repair-state.json`）或上下文触及 **180k tokens / 45 轮** 时，`blueprint.py` 自动转入 `BLOCKED` 并触发熔断锁。
+   - 熔断状态下禁止第 3 轮修改，仅允许 `blueprint.py status <ID>`、`blueprint.py handoff <ID>` 更新 `.ai/handoff.md` 与 `git commit` 交接；必须由人类运行 `python scripts/harness/blueprint.py reset-breaker <ID> --role Human --reason "..."` 解锁。
 
-## Step 3: 确定性完成门禁与运行时验证（节点 5 & 6）
-1. 运行 `python scripts/harness/verify_router.py --gate` 执行变更域测试及防作弊校验（禁止删测试、禁加 `.skip`/`#[ignore]`、禁超热文档字节上限）。
-2. 若改动 UI / 界面交互，触发 `ui-verify`（Playwright CLI / CDP）真实运行验证并固化回归测试。
-3. 若改动模型安全/行为逻辑，运行 `evals/` 离线评测（如 `npx promptfoo eval`）。
+## Step 3: 独立完成门禁与运行时评测（`gate` · `Role: Verifier`）
+1. 仅在当前 `worktree_tree_hash` 已通过 `verify` 后执行（严禁 `Verifier` 跳过 `verify` 或在门禁中修改业务代码）：
+   `python scripts/harness/blueprint.py gate <ID> --role Verifier`
+2. 自动执行 `verify_router.py --gate` 及适用运行时评测（`ui-verify` / `evals/` / `bench_gate`），落盘 `gate.json` 与 `eval.json`，生成 `.cache/harness/runs/<ID>/review-packet.md` 并推至 `REVIEWING`。
 
-## Step 4: 单一审查、人类卡点与收口（节点 7 & 8）
-1. 生成审查包：`python scripts/harness/brief.py --review --base <task-start-commit>`。
-2. 仅启动 **1 名**独立只读 `Reviewer`，直接投喂审查包（修复后通过 `send_message` 复用同一 Reviewer，严禁多次冷启动新 Reviewer）。
-3. 遇新增 ADR、第三方依赖/许可、主观视觉确认或发布签名时停下等待人类拍板。
-4. 门禁与审查全绿后，精确 `git add <paths>` 本地提交，再运行：
-   `python scripts/harness/task_ledger.py complete <ID> --commit <SHA>`
+## Step 4: 隔离对抗审查、人类卡点与归档收口（`review` / `finish`）
+1. **Role 隔离审查**：严禁 `Builder` 伪造或自审 `review`。仅启动 **1 名**独立只读 `Reviewer` 消费 `.cache/harness/runs/<ID>/review-packet.md` 并产出 `.cache/harness/runs/<ID>/review.json`（若退回 `FAIL`，修复后重跑 `verify` + `gate` 并通过 `send_message` 复用同一 `Reviewer`）。
+2. 运行 `python scripts/harness/blueprint.py review <ID> --role Reviewer` 校验 `review.json`：按风险推进至 `WAITING_HUMAN` 或 `READY_TO_COMMIT`。
+3. 若处于 `WAITING_HUMAN`（L3、触发 `humanGateWatchPaths`、ADR/依赖许可/视觉/发布），停下等待人类在工作区外终端写入审批回执。
+4. 门禁与审查全绿后，精确 `git add -- <paths>` 本地提交，再运行：
+   `python scripts/harness/blueprint.py finish <ID> --commit <SHA>`
+   校验全套证据 `worktree_tree_hash == <SHA>^{tree}` 后写入 `final.json` 并归档至 `.ai/archive/tasks-done.jsonl`。
+5. 若进程意外中断，先执行 `python scripts/harness/blueprint.py status <ID>`，再运行 `python scripts/harness/blueprint.py recover <ID>` 从最后已验证状态恢复（严禁跳过未过门禁）。
