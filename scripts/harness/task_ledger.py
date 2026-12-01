@@ -335,13 +335,39 @@ def _is_git_worktree(root: Path) -> bool:
     return run_git(root, "rev-parse", "--is-inside-work-tree").strip() == "true"
 
 
-def _external_approval_candidates(root: Path, task_id: str) -> list[Path]:
+def _approval_config(root: Path) -> tuple[str, str, bool]:
+    cfg = load_config(root)
+    approval_cfg = cfg.get("approval") if isinstance(cfg.get("approval"), dict) else {}
+    env_name = str(approval_cfg.get("externalDirEnv") or "HARNESS_APPROVAL_DIR").strip() or "HARNESS_APPROVAL_DIR"
+    default_subdir = str(approval_cfg.get("defaultRootSubdir") or ".ai-harness-approvals").strip() or ".ai-harness-approvals"
+    require_spec_match = bool(approval_cfg.get("requireSpecHashMatch", True))
+    return env_name, default_subdir, require_spec_match
+
+
+def _safe_project_name(root: Path) -> str:
     project_name = str(load_config(root).get("projectName") or root.name or "default").strip() or "default"
-    env_dir = os.environ.get("HARNESS_APPROVAL_DIR", "").strip()
-    base = Path(env_dir).expanduser() if env_dir else (Path.home() / ".ai-harness-approvals")
+    if project_name in {".", ".."} or "/" in project_name or "\\" in project_name:
+        raise ValueError(f"Invalid projectName for external approval path: {project_name!r}")
+    return project_name
+
+
+def external_approval_base(root: Path) -> Path:
+    env_name, default_subdir, _req_spec = _approval_config(root)
+    env_dir = os.environ.get(env_name, "").strip()
+    return Path(env_dir).expanduser().resolve() if env_dir else (Path.home() / default_subdir).resolve()
+
+
+def external_approval_path(root: Path, task_id: str) -> Path:
+    tid = evidence._validate_task_id(task_id)
+    return external_approval_base(root) / _safe_project_name(root) / f"{tid}.json"
+
+
+def _external_approval_candidates(root: Path, task_id: str) -> list[Path]:
+    tid = evidence._validate_task_id(task_id)
+    base = external_approval_base(root)
     return [
-        base / project_name / f"{task_id}.json",
-        base / f"{task_id}.json",
+        base / _safe_project_name(root) / f"{tid}.json",
+        base / f"{tid}.json",
     ]
 
 
@@ -351,6 +377,7 @@ def _validate_external_receipt(
     task_id: str,
     expected_tree_hash: str,
     expected_spec_hash: str,
+    require_spec_hash: bool = True,
 ) -> dict[str, Any]:
     try:
         receipt = json.loads(receipt_path.read_text(encoding="utf-8-sig"))
@@ -368,18 +395,24 @@ def _validate_external_receipt(
     if "status" in receipt and receipt.get("status") != "PASS":
         raise ValueError(f"Approval receipt status in '{receipt_path}' must be 'PASS'")
     approver = str(receipt.get("approver") or "").strip()
+    scope = str(receipt.get("scope") or "").strip()
     approved_at = str(receipt.get("approved_at") or "").strip()
     if not approver:
         raise ValueError(f"Approval receipt '{receipt_path}' missing 'approver'")
+    if not scope:
+        raise ValueError(f"Approval receipt '{receipt_path}' missing 'scope'")
     if not _is_iso_datetime(approved_at):
         raise ValueError(f"Approval receipt '{receipt_path}' has invalid 'approved_at'")
     if receipt.get("worktree_tree_hash") != expected_tree_hash:
         raise ValueError(
             f"Stale approval receipt '{receipt_path}': tree_hash {receipt.get('worktree_tree_hash')} != {expected_tree_hash}"
         )
-    if receipt.get("spec_hash") and receipt.get("spec_hash") != expected_spec_hash:
+    rec_spec = str(receipt.get("spec_hash") or "").strip()
+    if require_spec_hash and not rec_spec:
+        raise ValueError(f"Approval receipt '{receipt_path}' missing 'spec_hash'")
+    if rec_spec and rec_spec != expected_spec_hash:
         raise ValueError(
-            f"Stale approval receipt '{receipt_path}': spec_hash {receipt.get('spec_hash')} != {expected_spec_hash}"
+            f"Stale approval receipt '{receipt_path}': spec_hash {rec_spec} != {expected_spec_hash}"
         )
     return receipt
 
@@ -391,6 +424,7 @@ def _verify_human_approval(
     expected_spec_hash: str,
     expected_tree_hash: str,
 ) -> dict[str, Any]:
+    env_name, _default_subdir, require_spec_match = _approval_config(root)
     ext_path = next((p for p in _external_approval_candidates(root, task_id) if p.is_file()), None)
     if ext_path is not None:
         receipt = _validate_external_receipt(
@@ -398,6 +432,7 @@ def _verify_human_approval(
             task_id=task_id,
             expected_tree_hash=expected_tree_hash,
             expected_spec_hash=expected_spec_hash,
+            require_spec_hash=require_spec_match,
         )
         evidence.record_approval_evidence(
             root,
@@ -406,7 +441,7 @@ def _verify_human_approval(
             worktree_tree_hash=expected_tree_hash,
             decision="APPROVED",
             approver=str(receipt["approver"]),
-            scope=str(receipt.get("scope") or f"human-approval:{task_id}"),
+            scope=str(receipt["scope"]),
             approved_at=str(receipt["approved_at"]),
             notes=str(receipt.get("notes") or ""),
             receipt_path=str(ext_path),
@@ -427,22 +462,94 @@ def _verify_human_approval(
         expected_spec_hash=expected_spec_hash,
         expected_tree_hash=expected_tree_hash,
     )
-    if approval_data.get("receipt_path"):
-        ref = Path(str(approval_data["receipt_path"]))
-        if not ref.is_file():
-            raise ValueError(f"Referenced approval receipt_path missing: {ref}")
-        _validate_external_receipt(
-            ref,
-            task_id=task_id,
-            expected_tree_hash=expected_tree_hash,
-            expected_spec_hash=expected_spec_hash,
+    raw_ref = str(approval_data.get("receipt_path") or "").strip()
+    if not raw_ref:
+        raise ValueError(
+            f"Local approval.json for '{task_id}' lacks an out-of-workspace 'receipt_path'; "
+            "run human approval command in an external terminal"
         )
+    ref = Path(raw_ref).resolve()
+    runs_dir = (root / evidence.RUNS_REL).resolve()
+    if ref.is_relative_to(runs_dir):
+        raise ValueError(f"Approval receipt_path cannot reside inside evidence runs directory: {ref}")
+    if not os.environ.get(env_name, "").strip() and ref.is_relative_to(root.resolve()):
+        raise ValueError(f"Approval receipt_path cannot reside inside workspace root: {ref}")
+    if not ref.is_file():
+        raise ValueError(f"Referenced approval receipt_path missing: {ref}")
+    _validate_external_receipt(
+        ref,
+        task_id=task_id,
+        expected_tree_hash=expected_tree_hash,
+        expected_spec_hash=expected_spec_hash,
+        require_spec_hash=require_spec_match,
+    )
     if approval_data.get("decision") != "APPROVED" or evidence.effective_status(approval_data) != "PASS":
         raise ValueError(
             f"Human approval for '{task_id}' is not APPROVED/PASS "
             f"(decision={approval_data.get('decision')!r}, status={evidence.effective_status(approval_data)!r})"
         )
     return approval_data
+
+
+def approve_task(
+    root: Path,
+    task_id: str,
+    *,
+    approver: str,
+    decision: str = "APPROVED",
+    scope: str = "",
+    notes: str = "",
+    approved_at: str = "",
+) -> dict[str, Any]:
+    """Generate an out-of-workspace human approval receipt bound to current tree_hash and spec_hash."""
+    eff_approver = str(approver or "").strip()
+    if not eff_approver:
+        raise ValueError("Approver identity is required (--approver)")
+    eff_decision = str(decision or "APPROVED").strip().upper()
+    if eff_decision not in {"APPROVED", "REJECTED"}:
+        raise ValueError(f"Approval decision must be APPROVED or REJECTED (got {decision!r})")
+
+    doc = load_tasks_doc(root)
+    idx = _find_task_index(doc["tasks"], task_id)
+    if idx is None:
+        raise ValueError(f"Task '{task_id}' not found in .ai/tasks.json")
+    target = doc["tasks"][idx]
+    canonical_id = str(target["id"])
+    risk_level = str(target.get("riskLevel") or "L2")
+
+    dest = external_approval_path(root, canonical_id)
+    if dest.resolve().is_relative_to(root.resolve()):
+        raise ValueError(
+            f"Refusing to write human approval receipt inside workspace root ({dest}); "
+            "set HARNESS_APPROVAL_DIR outside the repository or unset it to use ~/.ai-harness-approvals"
+        )
+
+    spec_hash = _effective_spec_hash_for_task(root, target)
+    tree_hash = evidence.compute_worktree_tree_hash(root)
+    eff_scope = str(scope or "").strip() or f"{risk_level}:{canonical_id}"
+    eff_time = approved_at.strip() or datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+    if not _is_iso_datetime(eff_time):
+        raise ValueError(f"Invalid ISO-8601 timestamp for approved_at: {eff_time!r}")
+
+    receipt: dict[str, Any] = {
+        "schema_version": 1,
+        "task_id": canonical_id,
+        "project": _safe_project_name(root),
+        "decision": eff_decision,
+        "status": "PASS" if eff_decision == "APPROVED" else "FAIL",
+        "approver": eff_approver,
+        "scope": eff_scope,
+        "approved_at": eff_time,
+        "worktree_tree_hash": tree_hash,
+        "spec_hash": spec_hash,
+        "notes": str(notes or "").strip(),
+    }
+    leaks = evidence.find_secret_leaks(receipt)
+    if leaks:
+        raise ValueError(f"Approval receipt contains forbidden secrets/PII: {'; '.join(leaks)}")
+
+    atomic_write_text(dest, json.dumps(receipt, ensure_ascii=False, indent=2) + "\n")
+    return {"receipt_path": str(dest), "receipt": receipt}
 
 
 def _effective_spec_hash_for_task(root: Path, task: dict[str, Any]) -> str:
@@ -493,12 +600,13 @@ def _verify_transition_guards(
     if to_state == "REVIEWING":
         return
 
-    human_required = risk_level == "L3" or bool(gate_data.get("human_gates_required", False))
+    req = evidence.resolve_risk_requirements(root, risk_level, gate_data=gate_data)
+    human_required = bool(req["require_human_approval"])
 
     if to_state == "WAITING_HUMAN":
         review_path = evidence.evidence_path(root, tid, "review")
         if from_state == "REVIEWING":
-            if risk_level in {"L2", "L3"} and not review_path.is_file():
+            if req["require_review"] and not review_path.is_file():
                 raise ValueError(f"Cannot advance {tid} ({risk_level}) from REVIEWING to WAITING_HUMAN without review.json")
             if review_path.is_file():
                 rv = evidence.read_evidence(
@@ -515,13 +623,15 @@ def _verify_transition_guards(
 
     # to_state == "READY_TO_COMMIT"
     if from_state == "VERIFYING":
-        if risk_level in {"L2", "L3"}:
+        if req["require_review"]:
             raise ValueError(f"Task '{tid}' ({risk_level}) requires REVIEWING before READY_TO_COMMIT")
+        if req["require_eval"]:
+            raise ValueError(f"Task '{tid}' ({risk_level}) requires eval.json before READY_TO_COMMIT")
         if human_required:
             raise ValueError(f"Task '{tid}' requires WAITING_HUMAN approval before READY_TO_COMMIT")
 
     review_path = evidence.evidence_path(root, tid, "review")
-    if risk_level in {"L2", "L3"} or review_path.is_file():
+    if req["require_review"] or review_path.is_file():
         rv = evidence.read_evidence(
             root,
             tid,
@@ -534,7 +644,7 @@ def _verify_transition_guards(
             raise ValueError(f"Cannot enter READY_TO_COMMIT: review verdict is {rv.get('verdict')!r}")
 
     eval_path = evidence.evidence_path(root, tid, "eval")
-    if risk_level == "L3" or eval_path.is_file():
+    if req["require_eval"] or eval_path.is_file():
         ev = evidence.read_evidence(
             root,
             tid,
@@ -769,7 +879,8 @@ def complete_task(
             expected_spec_hash=spec_hash,
             expected_tree_hash=commit_tree,
         )
-        if risk_level == "L3" or bool(gate_data.get("human_gates_required", False)):
+        req = evidence.resolve_risk_requirements(root, risk_level, gate_data=gate_data)
+        if req["require_human_approval"]:
             _verify_human_approval(root, canonical_id, expected_spec_hash=spec_hash, expected_tree_hash=commit_tree)
 
         evidence.record_final_evidence(
@@ -945,6 +1056,14 @@ def main(argv: list[str] | None = None) -> int:
     p_rec.add_argument("--reason", default="")
     p_rec.add_argument("--json", action="store_true")
 
+    p_app = sub.add_parser("approve", help="Human-only external approval receipt generator (blocked for AI agents)")
+    p_app.add_argument("task_id")
+    p_app.add_argument("--approver", required=True)
+    p_app.add_argument("--decision", choices=("APPROVED", "REJECTED"), default="APPROVED")
+    p_app.add_argument("--scope", default="")
+    p_app.add_argument("--notes", default="")
+    p_app.add_argument("--json", action="store_true")
+
     args = parser.parse_args(argv)
     try:
         if args.cmd == "next":
@@ -1018,6 +1137,22 @@ def main(argv: list[str] | None = None) -> int:
                 print(json.dumps(t, ensure_ascii=False, indent=2))
             else:
                 print(f"Recovered {t['id']} -> {t['status']}")
+            return 0
+
+        if args.cmd == "approve":
+            res = approve_task(
+                args.root,
+                args.task_id,
+                approver=args.approver,
+                decision=args.decision,
+                scope=args.scope,
+                notes=args.notes,
+            )
+            if args.json:
+                print(json.dumps(res, ensure_ascii=False, indent=2))
+            else:
+                r = res["receipt"]
+                print(f"Recorded {r['decision']} receipt for {r['task_id']} at {res['receipt_path']}")
             return 0
     except (OSError, ValueError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)

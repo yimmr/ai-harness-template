@@ -51,6 +51,42 @@
     "deny.toml",
     "docs/adr/"
   ],
+  "riskMatrix": {
+    "L0": {
+      "description": "Pure docs or non-behavioral maintenance",
+      "requireGate": true,
+      "requireEval": false,
+      "requireReview": false,
+      "requireHumanApproval": false
+    },
+    "L1": {
+      "description": "Local UI or routine logic (optional or sampled review)",
+      "requireGate": true,
+      "requireEval": false,
+      "requireReview": false,
+      "requireHumanApproval": false
+    },
+    "L2": {
+      "description": "Cross-module, persistence, API, or protocol changes",
+      "requireGate": true,
+      "requireEval": false,
+      "requireReview": true,
+      "requireHumanApproval": false
+    },
+    "L3": {
+      "description": "Security, secrets, privacy, migrations, realtime AV, ADR, licenses, or release",
+      "requireGate": true,
+      "requireEval": true,
+      "requireReview": true,
+      "requireHumanApproval": true
+    }
+  },
+  "approval": {
+    "externalDirEnv": "HARNESS_APPROVAL_DIR",
+    "defaultRootSubdir": ".ai-harness-approvals",
+    "requireTreeHashMatch": true,
+    "requireSpecHashMatch": true
+  },
   "profiles": {
     "windowsDesktop": {
       "enabled": false,

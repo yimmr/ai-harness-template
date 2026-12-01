@@ -24,7 +24,12 @@ from harness_common import (
 
 FILE_WRITE_TOOLS = {"edit_file", "write_file", "write_to_file", "replace_file_content", "multi_replace_file_content"}
 FILE_READ_TOOLS = {"read_file", "view_file"}
-SENSITIVE_PARTS = (".ssh", ".aws", ".gnupg", ".kube", ".gemini\\config")
+SENSITIVE_PARTS = (".ssh", ".aws", ".gnupg", ".kube", ".gemini\\config", ".ai-harness-approvals")
+APPROVAL_SUBCOMMANDS = frozenset({"approve", "human-approve", "reject", "record-approval"})
+APPROVAL_FORGERY_RE = re.compile(
+    r"(?:\.ai-harness-approvals|HARNESS_APPROVAL_DIR|record_approval_evidence|approve_task|approval\.json)",
+    re.IGNORECASE,
+)
 EXEMPT_MAINT_PREFIXES = (".ai/", ".agents/", "scripts/harness/", ".cache/")
 EXEMPT_MAINT_EXACT = frozenset({"AGENTS.md"})
 CLAIMED_WORK_STATES = task_ledger.ACTIVE_STATES - frozenset({"BLOCKED", "NEEDS_REBASE"})
@@ -155,6 +160,8 @@ def _check_bypass_env_assign(tok: str) -> str | None:
         return f"Blocked: hook bypass via environment variable '{name}={val}' is prohibited."
     if upper == "HUSKY_SKIP_HOOKS" and val_clean in {"1", "true", "yes", "on"}:
         return f"Blocked: hook bypass via environment variable '{name}={val}' is prohibited."
+    if upper == "HARNESS_APPROVAL_DIR":
+        return f"Blocked: overriding '{name}' in agent commands is prohibited."
     return None
 
 
@@ -200,6 +207,20 @@ def _check_target_protected(
     for part in SENSITIVE_PARTS:
         if f"\\{part}\\" in norm or norm.endswith(f"\\{part}"):
             return f"Blocked: access to sensitive path '{part}' is prohibited."
+
+    approval_cfg = cfg.get("approval") if isinstance(cfg.get("approval"), dict) else {}
+    ext_env = str(approval_cfg.get("externalDirEnv") or "HARNESS_APPROVAL_DIR").strip() or "HARNESS_APPROVAL_DIR"
+    ext_dir = os.environ.get(ext_env, "").strip()
+    if ext_dir:
+        try:
+            ext_base = Path(ext_dir).expanduser().resolve()
+            if _is_within(resolved, ext_base):
+                return "Blocked: direct access to out-of-workspace human approval directory is prohibited."
+        except OSError:
+            pass
+    default_subdir = str(approval_cfg.get("defaultRootSubdir") or ".ai-harness-approvals").strip()
+    if default_subdir and default_subdir.lower() in {p.lower() for p in resolved.parts}:
+        return f"Blocked: access to human approval directory '{default_subdir}' is prohibited."
 
     patterns = [str(p) for p in (cfg.get("protectedPaths") or []) if p]
     if not patterns:
@@ -306,6 +327,9 @@ def _check_path_candidate(
     if patterns and not is_exe and match_gitignore_patterns(norm_cand, patterns):
         return f"Blocked: command targets protected path '{cand}'."
 
+    if not is_exe and re.search(r"(?:^|/)\.cache/harness/runs/[^/]+/approval\.json$", norm_cand, re.IGNORECASE):
+        return f"Blocked: direct shell access to local approval artifact '{cand}' is prohibited."
+
     if root is None or cfg is None or cwd_base is None:
         if ".." in norm_cand.split("/"):
             return f"Blocked: parent directory traversal '{cand}' is prohibited."
@@ -406,6 +430,47 @@ def _check_command_paths(
             )
             if err:
                 return err
+    return None
+
+
+def _check_python_self_approval(rest: list[str]) -> str | None:
+    """Block `python ... task_ledger.py approve`, `-m task_ledger approve`, or inline `-c` approval forgery."""
+    py_val_flags = {"-W", "-X", "-Q", "--check-hash-based-pycs"}
+    idx = 0
+    while idx < len(rest):
+        tok = rest[idx]
+        if tok in py_val_flags:
+            idx += 2
+            continue
+        if tok == "-c" or tok.startswith("-c"):
+            inline = tok[2:] if len(tok) > 2 else " ".join(rest[idx + 1 :])
+            if APPROVAL_FORGERY_RE.search(inline):
+                return "Blocked: inline python attempting to access or forge human approval artifacts is prohibited."
+            return None
+        if tok == "-":
+            return "Blocked: opaque stdin python execution is prohibited."
+        if tok == "-m" and idx + 1 < len(rest):
+            mod = rest[idx + 1].lower()
+            if mod in {"task_ledger", "scripts.harness.task_ledger", "evidence", "scripts.harness.evidence"}:
+                pos = _extract_script_positionals(
+                    rest[idx + 2 :],
+                    value_flags={"--root", "--approver", "--decision", "--scope", "--notes", "--reason", "--commit", "--owner", "--kind", "--task", "--to"},
+                )
+                if pos and pos[0].lower() in APPROVAL_SUBCOMMANDS:
+                    return "Blocked: self-approval via harness CLI is prohibited; human approval must be run by a human outside the agent session."
+            return None
+        if tok.startswith("-"):
+            idx += 1
+            continue
+        script_base = tok.replace("\\", "/").rsplit("/", 1)[-1].lower()
+        if script_base in {"task_ledger.py", "evidence.py"}:
+            pos = _extract_script_positionals(
+                rest[idx + 1 :],
+                value_flags={"--root", "--approver", "--decision", "--scope", "--notes", "--reason", "--commit", "--owner", "--kind", "--task", "--to"},
+            )
+            if pos and pos[0].lower() in APPROVAL_SUBCOMMANDS:
+                return "Blocked: self-approval via harness CLI is prohibited; human approval must be run by a human outside the agent session."
+        return None
     return None
 
 
@@ -524,6 +589,9 @@ def check_command_policy(
                     break
             if is_pip_mod and "install" in [t for t in lower[after_idx:] if not t.startswith("-")][:1]:
                 return "Blocked: python -m pip install is prohibited; use project venv/uv lockfile."
+            app_err = _check_python_self_approval(rest)
+            if app_err:
+                return app_err
         elif exe == "uv" and rest:
             lower = [t.lower() for t in rest]
             pos = [t for t in lower if not t.startswith("-")]
@@ -551,6 +619,14 @@ def check_file_policy(tool_name: str, args: dict[str, Any], payload: dict[str, A
     prot_err = _check_target_protected(target, root, cfg, workspaces)
     if prot_err:
         return prot_err
+
+    if tool_name in FILE_WRITE_TOOLS:
+        runs_dir = (root / ".cache" / "harness" / "runs").resolve()
+        if _is_within(target, runs_dir) and target.name.lower() == "approval.json":
+            return (
+                "Blocked: direct modification of local approval.json is prohibited; "
+                "human approval must come from an out-of-workspace terminal receipt."
+            )
 
     if any(_is_within(target, ws) for ws in workspaces):
         return None

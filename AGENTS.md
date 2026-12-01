@@ -11,7 +11,9 @@
 3. **契约先行与自愈封顶**：涉及跨端契约（`protocols/`）先锁 schema 并重新生成绑定再写调用方；自动修复同一失败**最多 2 轮**（`repair-state.json` 持久化），超限即熔断交接人工。
 4. **护栏不可绕过**：工作区启用 `.agents/hooks.json` 与 `lefthook.yml`，不得停用或绕过。
 
-## 3. 分级验收与人类卡点
-- **L0/L1/L2**：主会话单核实现 + 运行 `python scripts/harness/verify_router.py --gate`；L1/L2 由**最多 1 名** Reviewer 基于 `brief.py --review` Diff 包审查（复审复用同一会话）。
-- **L3**（跨端协议/安全/数据库迁移/实时/发布）：另配 1 名轻量 `flash` Verifier 核对独立门禁与行为评测。
-- **人类强制卡点**：新增架构 ADR、引入第三方依赖/许可变更、主观 UI 视觉验收、真实密钥/发布操作必须停下等待用户确认。
+## 3. 分级放行矩阵与防伪造人类审批
+- **L0**（纯文档/无行为维护）：`verify_router.py --gate` `PASS`（免独立 Review）。
+- **L1**（局部 UI/常规逻辑）：Gate `PASS` + 可选/抽样 Reviewer `PASS`。
+- **L2**（跨模块/持久化/API/协议）：Gate `PASS` + 独立 Reviewer `PASS`。
+- **L3**（安全/密钥/隐私/迁移/实时音视频/ADR/许可/发布）：Gate `PASS` + Verifier/Evals + Reviewer `PASS` + `WAITING_HUMAN` 审批；任何级别触碰 `humanGateWatchPaths`（如 `Cargo.toml`/`package.json`/`deny.toml`/`docs/adr/`）自动升格触发 `WAITING_HUMAN`。
+- **工作区外人类审批**：回执仅由人类在独立终端执行 `task_ledger.py approve` 写入工作区外 `~/.ai-harness-approvals/<projectName>/<TASK_ID>.json`（支持 `HARNESS_APPROVAL_DIR`）；`hook_guard.py` 物理禁止 Agent 写工作区外路径或自调审批命令，`task_ledger.py` 只读核验 `worktree_tree_hash`（业务改动即失效）。

@@ -17,7 +17,7 @@ SCRIPTS_DIR = Path(__file__).resolve().parent
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
-from harness_common import DEFAULT_ROOT, atomic_write_text  # noqa: E402
+from harness_common import DEFAULT_ROOT, atomic_write_text, load_config  # noqa: E402
 
 EVIDENCE_SCHEMA_REL = Path(".ai") / "schemas" / "evidence.schema.json"
 REVIEW_SCHEMA_REL = Path(".ai") / "schemas" / "review-report.schema.json"
@@ -27,6 +27,34 @@ EVIDENCE_KINDS = ("task", "gate", "eval", "review", "approval", "final")
 PRIOR_KINDS = ("task", "gate", "eval", "review", "approval")
 VALID_STATUSES = ("PASS", "FAIL", "SKIPPED", "NOT_APPLICABLE", "BLOCKED")
 VALID_REVIEW_VERDICTS = ("PASS", "FAIL", "NEEDS_HUMAN", "BLOCKED")
+VALID_RISK_LEVELS = ("L0", "L1", "L2", "L3")
+
+DEFAULT_RISK_MATRIX: dict[str, dict[str, bool]] = {
+    "L0": {
+        "requireGate": True,
+        "requireEval": False,
+        "requireReview": False,
+        "requireHumanApproval": False,
+    },
+    "L1": {
+        "requireGate": True,
+        "requireEval": False,
+        "requireReview": False,
+        "requireHumanApproval": False,
+    },
+    "L2": {
+        "requireGate": True,
+        "requireEval": False,
+        "requireReview": True,
+        "requireHumanApproval": False,
+    },
+    "L3": {
+        "requireGate": True,
+        "requireEval": True,
+        "requireReview": True,
+        "requireHumanApproval": True,
+    },
+}
 
 DEFAULT_EXCLUDED_TREE_PATHS = (".ai/tasks.json", ".ai/handoff.md")
 ALWAYS_IGNORED_TREE_PREFIXES = (".cache/", ".git/")
@@ -618,6 +646,8 @@ def validate_evidence_payload(root: Path, payload: Any, *, expected_kind: str | 
                 errors.append(f"$.decision: approval status 'PASS' requires decision 'APPROVED', got {decision!r}")
             if not str(payload.get("approver") or "").strip():
                 errors.append("$.approver: required when decision is 'APPROVED'")
+            if not str(payload.get("scope") or "").strip():
+                errors.append("$.scope: required when decision is 'APPROVED'")
             if not _is_iso_datetime(str(payload.get("approved_at") or "")):
                 errors.append("$.approved_at: valid ISO-8601 timestamp required when decision is 'APPROVED'")
         elif decision == "REJECTED" and top_status not in {"FAIL", "BLOCKED"}:
@@ -979,15 +1009,64 @@ def record_approval_evidence(
     return write_evidence(root, task_id, "approval", payload)
 
 
-def _required_prior_kinds(risk_level: str, gate_data: dict[str, Any]) -> set[str]:
-    req = {"task", "gate"}
-    if risk_level in {"L2", "L3"}:
-        req.add("review")
-    if risk_level == "L3":
-        req.update({"eval", "review", "approval"})
-    if bool(gate_data.get("human_gates_required", False)):
-        req.add("approval")
-    return req
+def resolve_risk_requirements(
+    root: Path | None,
+    risk_level: str,
+    *,
+    gate_data: dict[str, Any] | None = None,
+    human_gates_required: bool | None = None,
+) -> dict[str, Any]:
+    """Resolve fail-closed risk-tier gate/eval/review/human-approval requirements."""
+    tier = str(risk_level or "").strip().upper()
+    if tier not in VALID_RISK_LEVELS:
+        raise EvidenceError(f"Invalid risk_level {risk_level!r}; expected one of {', '.join(VALID_RISK_LEVELS)}")
+
+    base = dict(DEFAULT_RISK_MATRIX[tier])
+    if root is not None:
+        cfg = load_config(root)
+        cfg_matrix = cfg.get("riskMatrix")
+        if isinstance(cfg_matrix, dict) and isinstance(cfg_matrix.get(tier), dict):
+            tier_cfg = cfg_matrix[tier]
+            for key in ("requireGate", "requireEval", "requireReview", "requireHumanApproval"):
+                if key in tier_cfg:
+                    # Fail-closed floor: config may tighten requirements, never weaken mandatory defaults.
+                    base[key] = bool(base[key]) or bool(tier_cfg[key])
+
+    escalated = bool((gate_data or {}).get("human_gates_required", False))
+    if human_gates_required is not None:
+        escalated = escalated or bool(human_gates_required)
+
+    req_gate = True
+    req_eval = bool(base["requireEval"])
+    req_review = bool(base["requireReview"])
+    req_human = bool(base["requireHumanApproval"]) or escalated
+
+    required_kinds = {"task", "gate"}
+    if req_review:
+        required_kinds.add("review")
+    if req_eval:
+        required_kinds.add("eval")
+    if req_human:
+        required_kinds.add("approval")
+
+    return {
+        "risk_level": tier,
+        "require_gate": req_gate,
+        "require_eval": req_eval,
+        "require_review": req_review,
+        "require_human_approval": req_human,
+        "escalated_by_watch_paths": escalated,
+        "required_kinds": required_kinds,
+    }
+
+
+def _required_prior_kinds(
+    risk_level: str,
+    gate_data: dict[str, Any],
+    *,
+    root: Path | None = None,
+) -> set[str]:
+    return resolve_risk_requirements(root, risk_level, gate_data=gate_data)["required_kinds"]
 
 
 def record_final_evidence(
@@ -1008,7 +1087,8 @@ def record_final_evidence(
     eff_spec_hash = spec_hash or str(task_data["spec_hash"])
     gate_data = read_evidence(root, tid, "gate", expected_spec_hash=eff_spec_hash, expected_tree_hash=commit_tree)
 
-    req_kinds = _required_prior_kinds(risk_level, gate_data)
+    req_info = resolve_risk_requirements(root, risk_level, gate_data=gate_data)
+    req_kinds = req_info["required_kinds"]
     loaded: dict[str, dict[str, Any]] = {"task": task_data, "gate": gate_data}
 
     for kind in ("eval", "review", "approval"):
@@ -1019,7 +1099,7 @@ def record_final_evidence(
             raise EvidenceError(f"Missing required '{kind}' evidence for {tid} ({risk_level})")
 
     for kind, data in loaded.items():
-        if kind == "approval" and (risk_level == "L3" or gate_data.get("human_gates_required")):
+        if kind == "approval" and req_info["require_human_approval"]:
             if effective_status(data) != "PASS":
                 raise EvidenceError(f"Human approval must be PASS for {tid}, got {effective_status(data)}")
         elif not is_passing_evidence(data):
@@ -1106,10 +1186,11 @@ def trace_final_evidence(root: Path, task_id: str, *, verify_commit_tree: bool =
     gate_data = traced.get("gate")
     if not gate_data:
         raise EvidenceError(f"final.json for {tid} missing 'gate' trace ref")
-    for req_kind in _required_prior_kinds(str(final_data["risk_level"]), gate_data):
+    req_info = resolve_risk_requirements(root, str(final_data["risk_level"]), gate_data=gate_data)
+    for req_kind in req_info["required_kinds"]:
         if req_kind not in traced:
             raise EvidenceError(f"final.json for {tid} missing required '{req_kind}' trace ref")
-    if (final_data["risk_level"] == "L3" or gate_data.get("human_gates_required")) and effective_status(traced["approval"]) != "PASS":
+    if req_info["require_human_approval"] and effective_status(traced["approval"]) != "PASS":
         raise EvidenceError(f"final.json for {tid} requires PASS human approval")
 
     return {
