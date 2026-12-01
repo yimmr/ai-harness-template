@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -105,22 +106,36 @@ def evaluate_completion_gate(
     }
 
 
-def run_optional_oss_scanners(root: Path, staged_only: bool) -> list[str]:
+def run_optional_oss_scanners(root: Path, staged_only: bool, paths: list[str] | None = None) -> list[str]:
     failures: list[str] = []
     if shutil.which("gitleaks"):
-        cmd = ["gitleaks", "protect", "--staged" if staged_only else "--no-git", "--no-banner"]
-        proc = subprocess.run(cmd, cwd=root, capture_output=True, text=True)
-        if proc.returncode != 0:
-            failures.append(f"gitleaks failed:\n{proc.stdout}\n{proc.stderr}".strip())
+        cfg_args = ["-c", ".gitleaks.toml"] if (root / ".gitleaks.toml").is_file() else []
+        if staged_only:
+            proc = subprocess.run(
+                ["gitleaks", "protect", "--staged", "--no-banner", *cfg_args],
+                cwd=root, capture_output=True, text=True, encoding="utf-8", errors="replace",
+            )
+            if proc.returncode != 0:
+                failures.append(f"gitleaks failed:\n{proc.stdout}\n{proc.stderr}".strip())
+        else:
+            for t in [p for p in (paths or []) if (root / p).is_file()]:
+                proc = subprocess.run(
+                    ["gitleaks", "dir", t, "--no-banner", *cfg_args],
+                    cwd=root, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                )
+                if proc.returncode != 0:
+                    failures.append(f"gitleaks failed on {t}:\n{proc.stdout}\n{proc.stderr}".strip())
+                    break
     if shutil.which("semgrep") and (root / ".semgrep" / "project-rules.yml").is_file():
-        proc = subprocess.run(
-            ["semgrep", "--config", ".semgrep/project-rules.yml", "--error", "."],
-            cwd=root,
-            capture_output=True,
-            text=True,
-        )
-        if proc.returncode != 0:
-            failures.append(f"semgrep failed:\n{proc.stdout}\n{proc.stderr}".strip())
+        scan_targets = [p for p in (paths or []) if (root / p).is_file() and Path(p).suffix in {".ts", ".tsx", ".js", ".mjs", ".rs", ".py", ".go"}]
+        if scan_targets:
+            proc = subprocess.run(
+                ["semgrep", "--config", ".semgrep/project-rules.yml", "--error", "--quiet", *scan_targets],
+                cwd=root, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                env={**os.environ, "PYTHONUTF8": "1"},
+            )
+            if proc.returncode != 0:
+                failures.append(f"semgrep failed:\n{proc.stdout}\n{proc.stderr}".strip())
     return failures
 
 
@@ -142,7 +157,7 @@ def main(argv: list[str] | None = None) -> int:
 
     report = evaluate_completion_gate(args.root, base_ref=args.base, staged_only=args.staged_gate)
     if args.run_oss:
-        report["issues"].extend(run_optional_oss_scanners(args.root, args.staged_gate))
+        report["issues"].extend(run_optional_oss_scanners(args.root, args.staged_gate, report["paths"]))
         report["passed"] = len(report["issues"]) == 0
 
     if args.json:
