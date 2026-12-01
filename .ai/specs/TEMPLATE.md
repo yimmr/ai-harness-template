@@ -1,5 +1,10 @@
 # Task Spec: <TASK_ID> — <一句话目标>
 
+- Spec-Status: DRAFT | LOCKED
+- Schema-Impact: 无
+- Test-Exempt-Reason: 无
+- Human-Gates: 无
+
 > 控制在 1 页纸以内。只写边界、契约与负向约束，不写大段背景故事。
 
 ## 1. 目标与边界
