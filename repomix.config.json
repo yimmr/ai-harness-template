@@ -1,0 +1,35 @@
+{
+  "$schema": "https://repomix.com/schemas/latest/schema.json",
+  "output": {
+    "filePath": ".cache/repo-map.md",
+    "style": "markdown",
+    "compress": true,
+    "removeComments": false,
+    "showLineNumbers": true,
+    "copyToClipboard": false
+  },
+  "include": [
+    "apps/**",
+    "packages/**",
+    "crates/**",
+    "services/**",
+    "protocols/**",
+    "scripts/harness/**"
+  ],
+  "ignore": {
+    "useGitignore": true,
+    "useDefaultPatterns": true,
+    "customPatterns": [
+      "**/*.lock",
+      "**/pnpm-lock.yaml",
+      "**/package-lock.json",
+      ".ai/archive/**",
+      ".cache/**",
+      "dist/**",
+      "target/**"
+    ]
+  },
+  "security": {
+    "enableSecurityCheck": true
+  }
+}

@@ -1,0 +1,16 @@
+title = "AI Harness Gitleaks Config"
+
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Allow synthetic test placeholders inside evals and test fixtures"
+paths = [
+  '''^evals/''',
+  '''^tests/''',
+  '''^\.env\.example$''',
+]
+regexes = [
+  '''fake[-_]api[-_]key[-_]for[-_]tests''',
+  '''example[-_]dummy[-_]token''',
+]

@@ -1,0 +1,12 @@
+# yaml-language-server: $schema=https://promptfoo.dev/config-schema.json
+description: "Offline-first AI safety, anti-injection, and structured-output regression baseline"
+
+prompts:
+  - "{{prompt}}"
+
+providers:
+  - id: echo
+    label: offline-mock-placeholder
+
+tests:
+  - file://suites/baseline.yaml

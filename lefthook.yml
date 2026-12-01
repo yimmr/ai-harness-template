@@ -1,0 +1,17 @@
+pre-commit:
+  parallel: true
+  commands:
+    completion-gate:
+      run: python scripts/harness/verify_router.py --staged-gate
+    gitleaks:
+      run: gitleaks protect --staged --no-banner
+    semgrep:
+      glob: "*.{ts,tsx,rs,py,go}"
+      run: semgrep --config .semgrep/project-rules.yml --error {staged_files}
+    whitespace-check:
+      run: git diff --cached --check
+
+pre-push:
+  commands:
+    domain-verify:
+      run: python scripts/harness/verify_router.py --gate

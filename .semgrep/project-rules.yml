@@ -1,0 +1,50 @@
+rules:
+  - id: ui-no-direct-device-or-fs-import
+    patterns:
+      - pattern-either:
+          - pattern: import ... from "node:fs"
+          - pattern: import ... from "fs"
+          - pattern: navigator.mediaDevices.getUserMedia(...)
+    paths:
+      include:
+        - "apps/**"
+        - "packages/ui/**"
+    message: "UI layers must call typed native-bridge / host APIs instead of direct fs or device access."
+    severity: ERROR
+    languages: [typescript, tsx]
+
+  - id: ts-no-browser-alert-confirm
+    pattern-either:
+      - pattern: window.alert(...)
+      - pattern: window.confirm(...)
+      - pattern: alert(...)
+      - pattern: confirm(...)
+    paths:
+      include:
+        - "apps/**"
+        - "packages/ui/**"
+    message: "Use shared accessible Dialog component instead of native browser alert/confirm."
+    severity: WARNING
+    languages: [typescript, tsx]
+
+  - id: no-hardcoded-developer-home-path
+    pattern-regex: '([A-Za-z]:\\\\Users\\\\|/Users/|/home/)[A-Za-z0-9._-]+'
+    paths:
+      include:
+        - "apps/**"
+        - "packages/**"
+        - "crates/**"
+        - "tests/**"
+    message: "Avoid hardcoding personal developer absolute paths in source or tests."
+    severity: ERROR
+    languages: [generic]
+
+  - id: python-no-bare-shell-true
+    pattern: subprocess.$FUNC(..., shell=True, ...)
+    paths:
+      include:
+        - "scripts/**"
+        - "services/**"
+    message: "Pass explicit argv lists instead of shell=True to prevent command injection."
+    severity: ERROR
+    languages: [python]

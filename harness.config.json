@@ -1,0 +1,68 @@
+{
+  "version": 1,
+  "projectName": "ai-harness-template",
+  "budget": {
+    "warnCtxTokens": 180000,
+    "criticalCtxTokens": 300000,
+    "maxTurns": 45,
+    "maxRepairAttempts": 2
+  },
+  "hotDocCaps": {
+    "AGENTS.md": { "maxLines": 60, "maxBytes": 3072 },
+    ".ai/handoff.md": { "maxLines": 40, "maxBytes": 2560 }
+  },
+  "protectedPaths": [
+    ".env",
+    ".env.*",
+    "!.env.example",
+    "**/.ssh/**",
+    "**/.aws/**"
+  ],
+  "hugeReadGuard": [
+    ".ai/archive/",
+    "dist/",
+    "target/",
+    "docs/api/"
+  ],
+  "contractSync": [
+    {
+      "watchPrefix": "protocols/",
+      "requiredAnyPrefix": ["packages/protocol/", "services/gateway/gen/", "crates/protocol/"],
+      "hint": "Modify schema + regenerate protocol bindings together before implementing callers."
+    }
+  ],
+  "domains": {
+    "frontend": {
+      "prefixes": ["apps/", "packages/ui/", "src/", "tests/e2e/"],
+      "exact": ["package.json", "pnpm-lock.yaml", "playwright.config.ts"],
+      "rules": [".agents/rules/frontend-ui.md"],
+      "checks": ["pnpm check", "pnpm test"]
+    },
+    "rust": {
+      "prefixes": ["crates/", "src-tauri/"],
+      "exact": ["Cargo.toml", "Cargo.lock", "deny.toml"],
+      "rules": [".agents/rules/native-rust.md"],
+      "checks": ["cargo check", "cargo test"]
+    },
+    "python": {
+      "prefixes": ["services/model-adapters/", "evals/"],
+      "exact": ["pyproject.toml", "uv.lock"],
+      "rules": [".agents/rules/contracts-and-services.md"],
+      "checks": ["ruff check .", "python -m unittest"]
+    },
+    "contracts": {
+      "prefixes": ["protocols/"],
+      "exact": ["buf.yaml"],
+      "rules": [".agents/rules/contracts-and-services.md"],
+      "checks": ["buf lint"]
+    }
+  },
+  "ignoreDomainPrefixes": [
+    ".ai/",
+    ".agents/",
+    ".devcontainer/",
+    ".semgrep/",
+    "docs/",
+    "scripts/harness/"
+  ]
+}

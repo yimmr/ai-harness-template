@@ -1,0 +1,27 @@
+{
+  "version": 1,
+  "tasks": [
+    {
+      "id": "DEMO-01",
+      "title": "Bootstrap core user settings panel with Playwright smoke test",
+      "riskLevel": "L2",
+      "status": "TODO",
+      "deps": [],
+      "boundaries": ["apps/", "packages/ui/", "tests/e2e/"],
+      "specPath": ".ai/specs/TEMPLATE.md",
+      "acceptance": "Settings panel renders without console errors; pnpm check and Playwright smoke test pass.",
+      "owner": null
+    },
+    {
+      "id": "DEMO-02",
+      "title": "Add typed IPC contract for settings persistence and offline security eval",
+      "riskLevel": "L3",
+      "status": "TODO",
+      "deps": ["DEMO-01"],
+      "boundaries": ["protocols/", "crates/", "evals/"],
+      "specPath": ".ai/specs/TEMPLATE.md",
+      "acceptance": "buf lint + bindings regenerated cleanly; Promptfoo baseline evals pass; independent Reviewer PASS.",
+      "owner": null
+    }
+  ]
+}
