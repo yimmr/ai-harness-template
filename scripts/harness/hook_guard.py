@@ -212,8 +212,10 @@ def handle_session_start(root: Path = DEFAULT_ROOT) -> dict[str, Any]:
 def main(argv: list[str] | None = None) -> int:
     args = sys.argv[1:] if argv is None else argv
     event = args[0] if args else ""
+    raw = ""
     try:
-        raw = sys.stdin.read()
+        if sys.stdin and not sys.stdin.isatty() and event != "session-start":
+            raw = sys.stdin.read()
         payload = json.loads(raw) if raw.strip() else {}
     except (OSError, ValueError):
         payload = {}

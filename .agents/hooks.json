@@ -4,7 +4,7 @@
     "SessionStart": [
       {
         "type": "command",
-        "command": "python scripts/harness/hook_guard.py session-start",
+        "command": "python ../scripts/harness/hook_guard.py session-start",
         "timeout": 10
       }
     ],
@@ -14,7 +14,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python scripts/harness/hook_guard.py pre-tool",
+            "command": "python ../scripts/harness/hook_guard.py pre-tool",
             "timeout": 10
           }
         ]
@@ -26,7 +26,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python scripts/harness/hook_guard.py post-tool",
+            "command": "python ../scripts/harness/hook_guard.py post-tool",
             "timeout": 10
           }
         ]
@@ -35,7 +35,7 @@
     "Stop": [
       {
         "type": "command",
-        "command": "python scripts/harness/hook_guard.py stop",
+        "command": "python ../scripts/harness/hook_guard.py stop",
         "timeout": 15
       }
     ]
