@@ -162,7 +162,14 @@ class _BlueprintSandboxMixin:
         self._git("-c", "user.name=Test", "-c", "user.email=t@e.invalid", "-c", "commit.gpgsign=false", "commit", "-qm", "base")
 
     def _git(self, *args: str) -> str:
-        return subprocess.check_output(["git", *args], cwd=self.root, stderr=subprocess.PIPE, text=True)
+        return subprocess.check_output(
+            ["git", *args],
+            cwd=self.root,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
 
     def _commit_all(self, paths: list[str], msg: str) -> str:
         self._git("add", "--", *paths)

@@ -83,7 +83,14 @@ class _SandboxMixin:
         self._git("-c", "user.name=Test", "-c", "user.email=t@e.invalid", "-c", "commit.gpgsign=false", "commit", "-qm", "base")
 
     def _git(self, *args: str) -> str:
-        return subprocess.check_output(["git", *args], cwd=self.root, stderr=subprocess.PIPE, text=True)
+        return subprocess.check_output(
+            ["git", *args],
+            cwd=self.root,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
 
 
 class HarnessTemplateTests(_SandboxMixin, unittest.TestCase):
@@ -418,6 +425,35 @@ class ProfileMatrixAndDoctorTests(_SandboxMixin, unittest.TestCase):
             harness_common.run_logged_command("echo forbidden", self.root, "bad-str")  # type: ignore[arg-type]
         with self.assertRaises(ValueError):
             harness_common.run_logged_command([], self.root, "bad-empty")
+
+    def test_run_git_and_review_packet_handle_utf8_without_pythonutf8(self):
+        # UTF-8 diff containing non-ASCII characters (including byte 0x80) must decode safely even when PYTHONUTF8 is unset.
+        (self.root / ".ai" / "handoff.md").write_text("# 交接\n- 当前阻塞：无\n", encoding="utf-8")
+        child_env = {k: v for k, v in os.environ.items() if k != "PYTHONUTF8"}
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                (
+                    "import sys; sys.path.insert(0, sys.argv[1]); "
+                    "import pathlib, brief, harness_common; "
+                    "r = pathlib.Path(sys.argv[2]); "
+                    "d = harness_common.run_git(r, 'diff', '--no-color', '-U3', 'HEAD'); "
+                    "assert isinstance(d, str) and '当前阻塞' in d, repr(d); "
+                    "pkt = brief.build_review_packet(r, base_ref='HEAD'); "
+                    "assert '当前阻塞' in pkt"
+                ),
+                str(HARNESS_DIR),
+                str(self.root),
+            ],
+            cwd=self.root,
+            env=child_env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+        self.assertEqual(proc.returncode, 0, f"stderr={proc.stderr}\nstdout={proc.stdout}")
 
     def test_doctor_profiles_and_strict_mode(self):
         # Core strict passes on template root even when optional OSS tools are missing.
@@ -1530,7 +1566,11 @@ class CompletionGateAndRouterTests(_SandboxMixin, unittest.TestCase):
         self.assertEqual(gate_ev_fail["status"], "FAIL")
 
         # Fix Python production code -> gate PASS + telemetry gate_pass event.
-        (self.root / "services" / "model-adapters" / "app.py").write_text("def add(a, b):\n    return a + b\n", encoding="utf-8")
+        # Note: vary byte length from the 29-byte failing version to avoid same-second .pyc mtime/size cache hits.
+        (self.root / "services" / "model-adapters" / "app.py").write_text(
+            "def add(a, b):\n    return a + b  # fixed\n",
+            encoding="utf-8",
+        )
         out_pass = io.StringIO()
         with contextlib.redirect_stdout(out_pass):
             rc_pass = verify_router.main(["--root", str(self.root), "--gate", "--task", "PY-01", "--json"])
@@ -2256,7 +2296,15 @@ class HookGuardSecurityTests(_SandboxMixin, unittest.TestCase):
 
         # Also verify direct shell=True execution when `python` is on PATH.
         if shutil.which("python"):
-            shell_proc = subprocess.run(session_cmd, shell=True, cwd=space_repo / "apps" / "web with spaces", capture_output=True, text=True)
+            shell_proc = subprocess.run(
+                session_cmd,
+                shell=True,
+                cwd=space_repo / "apps" / "web with spaces",
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+            )
             self.assertEqual(shell_proc.returncode, 0, f"shell=True session-start failed: {shell_proc.stderr}")
             self.assertIn("injectSteps", json.loads(shell_proc.stdout))
 

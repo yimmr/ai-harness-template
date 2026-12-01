@@ -83,7 +83,7 @@ def build_review_packet(root: Path, *, base_ref: str | None = None, max_diff_byt
 
     status_out = run_git(root, "status", "--short").strip() or "(clean)"
     stat_out = run_git(root, *stat_args).strip() or "(empty)"
-    diff_out = run_git(root, *diff_args)
+    diff_out = run_git(root, *diff_args) or ""
     if len(diff_out) > max_diff_bytes:
         diff_out = diff_out[:max_diff_bytes] + f"\n... [TRUNCATED at {max_diff_bytes} chars]"
 
@@ -105,7 +105,14 @@ def build_review_packet(root: Path, *, base_ref: str | None = None, max_diff_byt
 def generate_repo_map(root: Path) -> str:
     """Use repomix --compress if installed, else produce a lightweight rg/directory outline."""
     if shutil.which("repomix") and (root / "repomix.config.json").is_file():
-        proc = subprocess.run(["repomix", "--compress", "-c", "repomix.config.json"], cwd=root, capture_output=True, text=True)
+        proc = subprocess.run(
+            ["repomix", "--compress", "-c", "repomix.config.json"],
+            cwd=root,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
         if proc.returncode == 0:
             out_file = root / ".cache" / "repo-map.md"
             return f"Generated compressed Tree-sitter map at {out_file}"

@@ -148,7 +148,17 @@ def acquire_lock(
 def run_git(root: Path, *args: str) -> str:
     """Run a git command inside root and return decoded stdout, or '' on failure."""
     try:
-        return subprocess.check_output(["git", *args], cwd=root, stderr=subprocess.PIPE, text=True)
+        return (
+            subprocess.check_output(
+                ["git", *args],
+                cwd=root,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+            )
+            or ""
+        )
     except (OSError, subprocess.CalledProcessError):
         return ""
 
