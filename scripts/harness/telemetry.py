@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import os
 import re
 import sys
@@ -18,11 +19,30 @@ if str(SCRIPTS_DIR) not in sys.path:
 
 from harness_common import DEFAULT_ROOT, acquire_lock, atomic_write_text, load_config
 
-TASK_TAG_RE = re.compile(r"\[TASK:([A-Za-z0-9_-]+)\](?:\[ROLE:([A-Za-z0-9_-]+)\])?")
+TASK_TAG_RE = re.compile(r"\[TASK:([A-Za-z0-9][A-Za-z0-9_.-]{0,127})\](?:\s*\[ROLE:([A-Za-z0-9_-]+)\])?")
+ROLE_TAG_RE = re.compile(r"\[ROLE:([A-Za-z0-9_-]+)\]")
 LEDGER_REL = Path(".cache") / "telemetry" / "ledger.jsonl"
 EVENTS_REL = Path(".cache") / "telemetry" / "events.jsonl"
 ACTIVE_REL = Path(".cache") / "telemetry" / "active-task.json"
+SESSION_MAP_REL = Path(".cache") / "telemetry" / "session-map.json"
+SESSION_MAP_LOCK_REL = Path(".cache") / "telemetry" / "session-map.lock"
+TOKEN_LEDGER_LOCK_REL = Path(".cache") / "telemetry" / "token-ledger.lock"
+EVENTS_LOCK_REL = Path(".cache") / "telemetry" / "events.lock"
 RUNS_REL = Path(".cache") / "harness" / "runs"
+TASKS_REL = Path(".ai") / "tasks.json"
+ARCHIVE_REL = Path(".ai") / "archive" / "tasks-done.jsonl"
+
+DORA_EVENT_TYPES = frozenset({
+    "gate_pass",
+    "gate_fail",
+    "repair_attempt",
+    "breaker_trip",
+    "review_return",
+    "task_completed",
+    "escaped_defect",
+})
+KNOWN_EVENT_TYPES = DORA_EVENT_TYPES | frozenset({"breaker_reset", "review_pass"})
+VALID_GROUP_BY = frozenset({"task", "domain", "risk", "all"})
 
 _TASK_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
@@ -76,6 +96,47 @@ def _redact_secrets(text: str) -> str:
     return cleaned
 
 
+def _redact_obj(val: Any) -> Any:
+    if isinstance(val, str):
+        return _redact_secrets(val)
+    if isinstance(val, dict):
+        return {k: _redact_obj(v) for k, v in val.items()}
+    if isinstance(val, list):
+        return [_redact_obj(v) for v in val]
+    return val
+
+
+def _parse_iso_dt(val: Any) -> datetime | None:
+    if not isinstance(val, str):
+        return None
+    s = val.strip()
+    if not s or ("T" not in s and " " not in s):
+        return None
+    norm = s[:-1] + "+00:00" if s.endswith("Z") else s
+    try:
+        dt = datetime.fromisoformat(norm)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def _extract_task_and_role_tags(text: str) -> tuple[str | None, str | None]:
+    if not text:
+        return None, None
+    m = TASK_TAG_RE.search(text)
+    if not m:
+        return None, None
+    task_id = m.group(1)
+    role = m.group(2)
+    if not role:
+        rm = ROLE_TAG_RE.search(text)
+        if rm:
+            role = rm.group(1)
+    return task_id, (role.lower() if role else None)
+
+
 def read_active_task(root: Path) -> dict[str, Any] | None:
     path = root / ACTIVE_REL
     if not path.is_file():
@@ -104,28 +165,195 @@ def clear_active_task(root: Path) -> None:
         path.unlink()
 
 
+def _read_session_map_unlocked(root: Path) -> dict[str, dict[str, Any]]:
+    path = root / SESSION_MAP_REL
+    if not path.is_file():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return {}
+    raw_convs = data.get("conversations") if isinstance(data, dict) else None
+    if not isinstance(raw_convs, dict):
+        return {}
+    out: dict[str, dict[str, Any]] = {}
+    for cid, entry in raw_convs.items():
+        if isinstance(cid, str) and cid.strip() and isinstance(entry, dict) and entry.get("task_id"):
+            out[cid] = dict(entry)
+    return out
+
+
+def load_session_map(root: Path) -> dict[str, dict[str, Any]]:
+    """Load persisted conversation_id -> {task_id, role, source, updated_at} map."""
+    return _read_session_map_unlocked(root)
+
+
+def _write_session_map_entry_unlocked(
+    root: Path,
+    conversation_id: str,
+    task_id: str,
+    role: str,
+    *,
+    source: str,
+) -> dict[str, Any]:
+    convs = _read_session_map_unlocked(root)
+    entry = {
+        "task_id": task_id,
+        "role": role,
+        "source": source,
+        "updated_at": _utc_now_iso(),
+    }
+    convs[conversation_id] = entry
+    payload = {
+        "schema_version": 1,
+        "updated_at": _utc_now_iso(),
+        "conversations": convs,
+    }
+    atomic_write_text(root / SESSION_MAP_REL, json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
+    return entry
+
+
+def register_conversation(
+    root: Path,
+    conversation_id: str,
+    task_id: str,
+    role: str = "main",
+    *,
+    source: str = "explicit",
+    lock_timeout: float = 10.0,
+) -> dict[str, Any]:
+    """Bind a conversation_id to a specific task_id and role for parallel L3 attribution."""
+    cid = str(conversation_id or "").strip()
+    if not cid:
+        raise ValueError("conversation_id must be non-empty")
+    tid = _validate_task_id(task_id)
+    eff_role = str(role or "main").strip().lower() or "main"
+    with acquire_lock(root / SESSION_MAP_LOCK_REL, timeout=lock_timeout):
+        return _write_session_map_entry_unlocked(root, cid, tid, eff_role, source=source)
+
+
+def resolve_conversation_attribution(
+    root: Path,
+    conversation_id: str,
+    *,
+    explicit_task: str | None = None,
+    explicit_role: str | None = None,
+    tag_task: str | None = None,
+    tag_role: str | None = None,
+    session_map: dict[str, dict[str, Any]] | None = None,
+) -> tuple[str, str, str]:
+    """Resolve (task_id, role, source) prioritizing explicit -> [TASK:][ROLE:] -> session_map -> active_task."""
+    smap = session_map if session_map is not None else _read_session_map_unlocked(root)
+    mapped = smap.get(conversation_id) if conversation_id else None
+    active = read_active_task(root)
+
+    exp_t = str(explicit_task).strip() if explicit_task else ""
+    exp_r = str(explicit_role).strip().lower() if explicit_role else ""
+    t_task = str(tag_task).strip() if tag_task else ""
+    t_role = str(tag_role).strip().lower() if tag_role else ""
+
+    if exp_t:
+        task_id = exp_t
+        source = "explicit"
+    elif t_task:
+        task_id = t_task
+        source = "transcript_tag"
+    elif mapped and mapped.get("task_id"):
+        task_id = str(mapped["task_id"])
+        source = "session_map"
+    elif active and active.get("task_id"):
+        task_id = str(active["task_id"])
+        source = "active_task"
+    else:
+        task_id = "unassigned"
+        source = "unassigned"
+
+    mapped_role = str(mapped.get("role") or "").lower() if (mapped and mapped.get("task_id") == task_id) else ""
+    active_role = str(active.get("role") or "").lower() if (active and active.get("task_id") == task_id) else ""
+    role = exp_r or t_role or mapped_role or active_role or "main"
+    return task_id, role, source
+
+
 def record_event(
     root: Path,
     event_type: str,
     *,
     task_id: str | None = None,
     details: dict[str, Any] | None = None,
+    lock_timeout: float = 10.0,
 ) -> Path:
     """Append a structured harness telemetry event to .cache/telemetry/events.jsonl."""
     active = read_active_task(root)
     eff_task = task_id or (str(active["task_id"]) if active else "unassigned")
     row: dict[str, Any] = {
-        "ts": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+        "ts": _utc_now_iso(),
         "event": str(event_type),
         "task_id": eff_task,
     }
     if details:
-        row["details"] = dict(details)
+        row["details"] = _redact_obj(dict(details))
     out = root / EVENTS_REL
     out.parent.mkdir(parents=True, exist_ok=True)
-    with out.open("a", encoding="utf-8") as fh:
-        fh.write(json.dumps(row, ensure_ascii=False) + "\n")
+    with acquire_lock(root / EVENTS_LOCK_REL, timeout=lock_timeout):
+        with out.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(row, ensure_ascii=False) + "\n")
     return out
+
+
+def record_defect(
+    root: Path,
+    task_id: str,
+    *,
+    category: str,
+    note: str = "",
+    severity: str = "",
+    commit_sha: str = "",
+    domain: str = "",
+    risk_level: str = "",
+) -> dict[str, Any]:
+    """Record an escaped_defect event linked to task_id and its final.json evidence if present."""
+    tid = _validate_task_id(task_id)
+    cat = str(category or "").strip()
+    if not cat:
+        raise ValueError("defect category must be non-empty")
+    clean_note = _redact_secrets(str(note or "").strip())
+
+    final_path = root / RUNS_REL / tid / "final.json"
+    final_rel: str | None = None
+    eff_commit = str(commit_sha or "").strip()
+    eff_risk = str(risk_level or "").strip()
+    if final_path.is_file():
+        final_rel = final_path.relative_to(root).as_posix()
+        try:
+            fdata = json.loads(final_path.read_text(encoding="utf-8-sig"))
+            if isinstance(fdata, dict):
+                eff_commit = eff_commit or str(fdata.get("commit_sha") or "").strip()
+                eff_risk = eff_risk or str(fdata.get("risk_level") or "").strip()
+        except (OSError, ValueError):
+            pass
+
+    details: dict[str, Any] = {"category": cat, "note": clean_note}
+    if severity.strip():
+        details["severity"] = severity.strip()
+    if domain.strip():
+        details["domain"] = domain.strip()
+    if eff_risk:
+        details["risk_level"] = eff_risk
+    if eff_commit:
+        details["commit_sha"] = eff_commit
+    if final_rel:
+        details["final_evidence_path"] = final_rel
+
+    events_path = record_event(root, "escaped_defect", task_id=tid, details=details)
+    return {
+        "ok": True,
+        "task_id": tid,
+        "event": "escaped_defect",
+        "category": cat,
+        "note": clean_note,
+        "events_path": events_path.relative_to(root).as_posix(),
+        "final_evidence_path": final_rel,
+    }
 
 
 def load_events(root: Path) -> list[dict[str, Any]]:
@@ -583,9 +811,10 @@ def ingest_transcript(
 ) -> dict[str, Any]:
     """Idempotently append unseen (conversation_id, step_index) token rows."""
     if not transcript_path.is_file():
-        return {"added": 0, "skipped": 0, "task_id": "unassigned"}
+        return {"added": 0, "skipped": 0, "task_id": explicit_task or "unassigned", "role": (explicit_role or "main").lower()}
 
-    tagged_prompt = ""
+    tag_task: str | None = None
+    tag_role: str | None = None
     by_step: dict[int, dict[str, Any]] = {}
     dup_skipped = 0
     for line in transcript_path.read_text(encoding="utf-8-sig", errors="replace").splitlines():
@@ -599,11 +828,13 @@ def ingest_transcript(
         if not isinstance(item, dict):
             continue
         itype = str(item.get("type") or "")
-        if itype in {"USER_INPUT", "SYSTEM_MESSAGE"} and not tagged_prompt:
+        if itype in {"USER_INPUT", "SYSTEM_MESSAGE"} and not tag_task:
             content = item.get("content", "")
             text = content if isinstance(content, str) else json.dumps(content, ensure_ascii=True)
-            if TASK_TAG_RE.search(text):
-                tagged_prompt = text
+            t_id, t_role = _extract_task_and_role_tags(text)
+            if t_id:
+                tag_task = t_id
+                tag_role = t_role
         elif itype == "PLANNER_RESPONSE" and "input_tokens" in item:
             try:
                 step_idx = _parse_nonneg_int(item.get("step_index"))
@@ -632,32 +863,134 @@ def ingest_transcript(
                 by_step[step_idx] = row_data
 
     steps = [{k: v for k, v in st.items() if k != "_status"} for _, st in sorted(by_step.items())]
-    if not steps:
-        return {"added": 0, "skipped": dup_skipped, "task_id": explicit_task or "unassigned"}
 
-    m = TASK_TAG_RE.search(tagged_prompt) if tagged_prompt else None
-    active = read_active_task(root)
-    task_id = explicit_task or (m.group(1) if m else None) or (active["task_id"] if active else "unassigned")
-    role = (explicit_role or (m.group(2) if m and m.group(2) else None) or (active.get("role") if active else None) or "main").lower()
+    with acquire_lock(root / TOKEN_LEDGER_LOCK_REL):
+        with acquire_lock(root / SESSION_MAP_LOCK_REL):
+            smap = _read_session_map_unlocked(root)
+            task_id, role, attr_source = resolve_conversation_attribution(
+                root,
+                conversation_id,
+                explicit_task=explicit_task,
+                explicit_role=explicit_role,
+                tag_task=tag_task,
+                tag_role=tag_role,
+                session_map=smap,
+            )
+            if conversation_id and attr_source in {"explicit", "transcript_tag"} and task_id != "unassigned":
+                _write_session_map_entry_unlocked(root, conversation_id, task_id, role, source=attr_source)
 
-    seen = {(str(e["conversation_id"]), int(e["step_index"])) for e in load_entries(root)}
-    new_rows = []
-    skipped = dup_skipped
-    for st in steps:
-        key = (conversation_id, st["step_index"])
-        if key in seen or st["step_index"] < 0:
-            skipped += 1
-            continue
-        seen.add(key)
-        new_rows.append({"conversation_id": conversation_id, "task_id": task_id, "role": role, **st})
+        if not steps:
+            return {
+                "added": 0,
+                "skipped": dup_skipped,
+                "task_id": task_id,
+                "role": role,
+                "attribution_source": attr_source,
+            }
 
-    if new_rows:
-        out = root / LEDGER_REL
-        out.parent.mkdir(parents=True, exist_ok=True)
-        with out.open("a", encoding="utf-8") as fh:
-            for row in new_rows:
-                fh.write(json.dumps(row, ensure_ascii=True) + "\n")
-    return {"added": len(new_rows), "skipped": skipped, "task_id": task_id, "role": role}
+        seen = {(str(e["conversation_id"]), int(e["step_index"])) for e in load_entries(root)}
+        new_rows = []
+        skipped = dup_skipped
+        for st in steps:
+            key = (conversation_id, st["step_index"])
+            if key in seen or st["step_index"] < 0:
+                skipped += 1
+                continue
+            seen.add(key)
+            new_rows.append({"conversation_id": conversation_id, "task_id": task_id, "role": role, **st})
+
+        if new_rows:
+            out = root / LEDGER_REL
+            out.parent.mkdir(parents=True, exist_ok=True)
+            with out.open("a", encoding="utf-8") as fh:
+                for row in new_rows:
+                    fh.write(json.dumps(row, ensure_ascii=True) + "\n")
+
+    return {
+        "added": len(new_rows),
+        "skipped": skipped,
+        "task_id": task_id,
+        "role": role,
+        "attribution_source": attr_source,
+    }
+
+
+def _is_valid_rate(val: Any) -> bool:
+    return (not isinstance(val, bool)) and isinstance(val, (int, float)) and math.isfinite(float(val)) and float(val) >= 0.0
+
+
+def load_model_pricing(root: Path | None = None, config: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Load optional versioned modelPricing table from harness.config.json."""
+    cfg = config if config is not None else (load_config(root) if root is not None else {})
+    raw_pricing = cfg.get("modelPricing") if isinstance(cfg, dict) else None
+    if not isinstance(raw_pricing, dict):
+        return {"version": None, "effective_date": None, "currency": "USD", "models": {}, "models_lower": {}}
+
+    raw_models = raw_pricing.get("models")
+    models: dict[str, dict[str, float | None]] = {}
+    models_lower: dict[str, dict[str, float | None]] = {}
+    if isinstance(raw_models, dict):
+        for name, spec in raw_models.items():
+            mname = str(name or "").strip()
+            if not mname or not isinstance(spec, dict):
+                continue
+            inp = spec.get("inputPer1M", spec.get("input_per_1m"))
+            out = spec.get("outputPer1M", spec.get("output_per_1m"))
+            has_crd = ("cacheReadPer1M" in spec) or ("cache_read_per_1m" in spec)
+            crd = spec.get("cacheReadPer1M", spec.get("cache_read_per_1m"))
+            if not (_is_valid_rate(inp) and _is_valid_rate(out)):
+                continue
+            if has_crd and not _is_valid_rate(crd):
+                continue
+            normalized = {
+                "inputPer1M": float(inp),
+                "cacheReadPer1M": float(crd) if has_crd else None,
+                "outputPer1M": float(out),
+            }
+            models[mname] = normalized
+            models_lower[mname.lower()] = normalized
+
+    return {
+        "version": raw_pricing.get("version"),
+        "effective_date": raw_pricing.get("effectiveDate") or raw_pricing.get("effective_date"),
+        "currency": str(raw_pricing.get("currency") or "USD"),
+        "models": models,
+        "models_lower": models_lower,
+    }
+
+
+def estimate_entry_cost(entry: dict[str, Any], pricing: dict[str, Any]) -> float | None:
+    """Return USD cost for a single token row, or None when pricing is unknown (never $0)."""
+    model_name = str(entry.get("model") or "").strip()
+    if not model_name or model_name.lower() == "unknown":
+        return None
+    models = pricing.get("models") or {}
+    models_lower = pricing.get("models_lower") or {}
+    rates = models.get(model_name) or models_lower.get(model_name.lower())
+    if not isinstance(rates, dict):
+        return None
+
+    inp = int(entry.get("input_tokens") or 0)
+    crd = int(entry.get("cache_read_tokens") or 0)
+    out = int(entry.get("output_tokens") or 0)
+    crd_rate = rates.get("cacheReadPer1M")
+    if crd > 0 and crd_rate is None:
+        return None
+    eff_crd_rate = float(crd_rate) if crd_rate is not None else 0.0
+    return (inp * float(rates["inputPer1M"]) + crd * eff_crd_rate + out * float(rates["outputPer1M"])) / 1_000_000.0
+
+
+def estimate_entries_cost(entries: list[dict[str, Any]], pricing: dict[str, Any]) -> float | str:
+    """Return total USD cost across entries, or 'UNKNOWN' if empty or any entry lacks known pricing."""
+    if not entries:
+        return "UNKNOWN"
+    total = 0.0
+    for row in entries:
+        c = estimate_entry_cost(row, pricing)
+        if c is None:
+            return "UNKNOWN"
+        total += c
+    return round(total, 6)
 
 
 def _fmt(n: int) -> str:
@@ -668,9 +1001,122 @@ def _fmt(n: int) -> str:
     return str(n)
 
 
-def summarize(entries: list[dict[str, Any]], *, warn_ctx: int = 150_000, critical_ctx: int = 180_000) -> str:
-    if not entries:
-        return "No telemetry entries recorded."
+def _fmt_pct(val: float | None) -> str:
+    return f"{val:.1f}%" if val is not None else "N/A"
+
+
+def _fmt_cost(val: float | str) -> str:
+    if isinstance(val, (int, float)) and not isinstance(val, bool):
+        return f"${float(val):.4f}"
+    return "UNKNOWN"
+
+
+def _fmt_duration(seconds: float | None) -> str:
+    if seconds is None:
+        return "N/A"
+    s = max(0.0, float(seconds))
+    if s < 60.0:
+        return f"{s:.0f}s"
+    if s < 3600.0:
+        return f"{s / 60.0:.1f}m"
+    return f"{s / 3600.0:.2f}h"
+
+
+def _domains_for_boundaries(boundaries: list[str], config: dict[str, Any]) -> list[str]:
+    domains_cfg = config.get("domains") if isinstance(config, dict) else None
+    if not isinstance(domains_cfg, dict) or not boundaries:
+        return []
+    matched: list[str] = []
+    for dname, dcfg in domains_cfg.items():
+        if not isinstance(dcfg, dict):
+            continue
+        prefixes = [str(p).replace("\\", "/") for p in (dcfg.get("prefixes") or []) if p]
+        exact = {str(e).replace("\\", "/") for e in (dcfg.get("exact") or []) if e}
+        hit = False
+        for raw_b in boundaries:
+            b = str(raw_b or "").replace("\\", "/").lstrip("./")
+            if not b:
+                continue
+            if b in exact or any(b.startswith(p) or p.startswith(b.rstrip("/") + "/") for p in prefixes):
+                hit = True
+                break
+        if hit:
+            matched.append(str(dname))
+    return sorted(set(matched))
+
+
+def _load_task_metadata(root: Path | None, config: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    if root is None:
+        return {}
+    meta: dict[str, dict[str, Any]] = {}
+
+    def ingest_record(rec: dict[str, Any]) -> None:
+        tid = str(rec.get("id") or "").strip()
+        if not tid:
+            return
+        cur = dict(meta.get(tid) or {})
+        cur.update(rec)
+        if not cur.get("domains"):
+            bounds = [str(b) for b in (cur.get("boundaries") or []) if b]
+            inferred = _domains_for_boundaries(bounds, config)
+            if inferred:
+                cur["domains"] = inferred
+        meta[tid] = cur
+
+    arch_path = root / ARCHIVE_REL
+    if arch_path.is_file():
+        try:
+            for line in arch_path.read_text(encoding="utf-8-sig").splitlines():
+                s = line.strip()
+                if not s:
+                    continue
+                try:
+                    obj = json.loads(s)
+                except ValueError:
+                    continue
+                if isinstance(obj, dict):
+                    ingest_record(obj)
+        except OSError:
+            pass
+
+    tasks_path = root / TASKS_REL
+    if tasks_path.is_file():
+        try:
+            doc = json.loads(tasks_path.read_text(encoding="utf-8-sig"))
+            if isinstance(doc, dict) and isinstance(doc.get("tasks"), list):
+                for rec in doc["tasks"]:
+                    if isinstance(rec, dict):
+                        ingest_record(rec)
+        except (OSError, ValueError):
+            pass
+    return meta
+
+
+def _load_run_artifacts(root: Path | None, task_id: str) -> dict[str, Any]:
+    if root is None:
+        return {"run_dir": None, "final_path": None, "artifacts": {}}
+    run_dir = root / RUNS_REL / task_id
+    if not run_dir.is_dir():
+        return {"run_dir": None, "final_path": None, "artifacts": {}}
+    artifacts: dict[str, dict[str, Any]] = {}
+    for kind in ("task", "gate", "review", "final"):
+        fpath = run_dir / f"{kind}.json"
+        if fpath.is_file():
+            try:
+                data = json.loads(fpath.read_text(encoding="utf-8-sig"))
+                if isinstance(data, dict):
+                    artifacts[kind] = data
+            except (OSError, ValueError):
+                pass
+    final_file = run_dir / "final.json"
+    return {
+        "run_dir": run_dir.relative_to(root).as_posix(),
+        "final_path": final_file.relative_to(root).as_posix() if final_file.is_file() else None,
+        "artifacts": artifacts,
+    }
+
+
+def _dedupe_entries(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
     deduped: list[dict[str, Any]] = []
     seen_steps: set[tuple[str, int]] = set()
     for row in entries:
@@ -682,42 +1128,435 @@ def summarize(entries: list[dict[str, Any]], *, warn_ctx: int = 150_000, critica
                 continue
             seen_steps.add(key)
         deduped.append(row)
+    return deduped
 
-    by_task: dict[str, dict[str, Any]] = defaultdict(
-        lambda: {"turns": 0, "in": 0, "cache": 0, "out": 0, "max_ctx": 0, "sessions": set()}
-    )
+
+def _aggregate_group(group_name: str, rows: list[dict[str, Any]], *, warn_ctx: int, critical_ctx: int) -> dict[str, Any]:
+    turns = sum(int(r["turns"]) for r in rows)
+    sessions_set: set[str] = set()
+    for r in rows:
+        sessions_set.update(r.get("_sessions") or set())
+    sessions = len(sessions_set) if sessions_set else sum(int(r["sessions"]) for r in rows)
+    max_ctx = max((int(r["max_ctx"]) for r in rows), default=0)
+    in_tok = sum(int(r["in_tokens"]) for r in rows)
+    crd_tok = sum(int(r["cache_read_tokens"]) for r in rows)
+    out_tok = sum(int(r["out_tokens"]) for r in rows)
+    tot_in = in_tok + crd_tok
+    hit_pct = round((crd_tok / tot_in * 100.0), 2) if tot_in else 0.0
+
+    fp_rows = [r for r in rows if r["first_pass"] is not None]
+    first_pass_pct = round((sum(1 for r in fp_rows if r["first_pass"]) / len(fp_rows) * 100.0), 2) if fp_rows else None
+
+    repairs = sum(int(r["repairs"]) for r in rows)
+    breakers = sum(int(r["breakers"]) for r in rows)
+    rev_returns = sum(int(r["_review_returns"]) for r in rows)
+    rev_total = sum(int(r["_total_reviews"]) for r in rows)
+    review_return_pct = round((rev_returns / rev_total * 100.0), 2) if rev_total > 0 else None
+
+    if not rows or any(r["est_cost"] == "UNKNOWN" for r in rows):
+        est_cost: float | str = "UNKNOWN"
+    else:
+        est_cost = round(sum(float(r["est_cost"]) for r in rows), 6)
+
+    defects = sum(int(r["defects"]) for r in rows)
+    ct_vals = [float(r["cycle_time_seconds"]) for r in rows if r["cycle_time_seconds"] is not None]
+    cycle_time_seconds = round(sum(ct_vals) / len(ct_vals), 2) if ct_vals else None
+    alert = "HIGH_CTX" if max_ctx >= critical_ctx else ("WARN_CTX" if max_ctx >= warn_ctx else "-")
+    final_paths = sorted({str(r["final_evidence_path"]) for r in rows if r.get("final_evidence_path")})
+
+    return {
+        "group": group_name,
+        "tasks": len(rows),
+        "task_ids": sorted(str(r["task_id"]) for r in rows),
+        "turns": turns,
+        "sessions": sessions,
+        "max_ctx": max_ctx,
+        "in_tokens": in_tok,
+        "cache_read_tokens": crd_tok,
+        "hit_pct": hit_pct,
+        "out_tokens": out_tok,
+        "first_pass_pct": first_pass_pct,
+        "repairs": repairs,
+        "breakers": breakers,
+        "review_return_pct": review_return_pct,
+        "est_cost": est_cost,
+        "est_cost_display": _fmt_cost(est_cost),
+        "defects": defects,
+        "cycle_time_seconds": cycle_time_seconds,
+        "alert": alert,
+        "final_evidence_paths": final_paths,
+    }
+
+
+def compute_dora_summary(
+    root: Path | None = None,
+    *,
+    entries: list[dict[str, Any]] | None = None,
+    events: list[dict[str, Any]] | None = None,
+    pricing: dict[str, Any] | None = None,
+    warn_ctx: int = 150_000,
+    critical_ctx: int = 180_000,
+    task_filter: str | None = None,
+) -> dict[str, Any]:
+    """Compute per-task, per-domain, per-risk, and overall DORA + token/cost telemetry metrics."""
+    config = load_config(root) if root is not None else {}
+    eff_pricing = pricing if pricing is not None else load_model_pricing(root, config=config)
+    raw_entries = entries if entries is not None else (load_entries(root) if root is not None else [])
+    deduped = _dedupe_entries(raw_entries)
+    raw_events = events if events is not None else (load_events(root) if root is not None else [])
+    tasks_meta = _load_task_metadata(root, config)
+
+    entries_by_task: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for row in deduped:
-        b = by_task[str(row.get("task_id") or "unassigned")]
-        inp = int(row.get("input_tokens", 0))
-        crd = int(row.get("cache_read_tokens", 0))
-        b["turns"] += 1
-        b["in"] += inp
-        b["cache"] += crd
-        b["out"] += int(row.get("output_tokens", 0))
-        b["max_ctx"] = max(b["max_ctx"], inp + crd)
-        b["sessions"].add(str(row.get("conversation_id", "")))
+        entries_by_task[str(row.get("task_id") or "unassigned")].append(row)
 
-    lines = ["TASK           TURNS  SESS  MAX_CTX  IN(NEW)  CACHE_RD  HIT%   OUT     ALERT"]
-    lines.append("-------------  -----  ----  -------  -------  --------  -----  ------  --------")
-    for tid, b in sorted(by_task.items()):
-        tot = b["in"] + b["cache"]
-        hit = (b["cache"] / tot * 100.0) if tot else 0.0
-        alert = "HIGH_CTX" if b["max_ctx"] >= critical_ctx else ("WARN_CTX" if b["max_ctx"] >= warn_ctx else "-")
-        lines.append(
-            f"{tid:<13}  {b['turns']:<5}  {len(b['sessions']):<4}  {_fmt(b['max_ctx']):<7}  "
-            f"{_fmt(b['in']):<7}  {_fmt(b['cache']):<8}  {hit:>4.1f}%  {_fmt(b['out']):<6}  {alert}"
+    events_by_task: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for ev in raw_events:
+        events_by_task[str(ev.get("task_id") or "unassigned")].append(ev)
+
+    task_ids: set[str] = set(entries_by_task.keys()) | set(events_by_task.keys())
+    if root is not None and (root / RUNS_REL).is_dir():
+        for run_dir in (root / RUNS_REL).iterdir():
+            if run_dir.is_dir() and (run_dir / "final.json").is_file():
+                task_ids.add(run_dir.name)
+
+    if task_filter:
+        tf = task_filter.strip()
+        task_ids = {tid for tid in task_ids if tid == tf}
+
+    by_task_rows: list[dict[str, Any]] = []
+    for tid in sorted(task_ids):
+        t_entries = entries_by_task.get(tid, [])
+        t_events = events_by_task.get(tid, [])
+        meta = tasks_meta.get(tid, {})
+        run_info = _load_run_artifacts(root, tid)
+        arts = run_info["artifacts"]
+        final_art = arts.get("final") or {}
+        gate_art = arts.get("gate") or {}
+        review_art = arts.get("review") or {}
+        task_art = arts.get("task") or {}
+        final_telem = final_art.get("telemetry") if isinstance(final_art.get("telemetry"), dict) else {}
+
+        in_tok = sum(int(r.get("input_tokens") or 0) for r in t_entries)
+        crd_tok = sum(int(r.get("cache_read_tokens") or 0) for r in t_entries)
+        out_tok = sum(int(r.get("output_tokens") or 0) for r in t_entries)
+        max_ctx = max(((int(r.get("input_tokens") or 0) + int(r.get("cache_read_tokens") or 0)) for r in t_entries), default=0)
+        sessions_set = {str(r.get("conversation_id") or "") for r in t_entries if str(r.get("conversation_id") or "")}
+        tot_in = in_tok + crd_tok
+        hit_pct = round((crd_tok / tot_in * 100.0), 2) if tot_in else 0.0
+        est_cost = estimate_entries_cost(t_entries, eff_pricing)
+
+        gate_pass = 0
+        gate_fail = 0
+        repair_events = 0
+        breakers = 0
+        review_returns = 0
+        review_passes = 0
+        defect_events = 0
+        completed_events = 0
+        ev_domains: list[str] = []
+        ev_risk = ""
+        ev_commit = ""
+        ev_repair_max = 0
+        ev_completed_dt: datetime | None = None
+        all_dts: list[datetime] = []
+
+        for ev in t_events:
+            ename = str(ev.get("event") or "")
+            det = ev.get("details") if isinstance(ev.get("details"), dict) else {}
+            dt = _parse_iso_dt(ev.get("ts"))
+            if dt is not None:
+                all_dts.append(dt)
+            if ename == "gate_pass":
+                gate_pass += 1
+            elif ename == "gate_fail":
+                gate_fail += 1
+            elif ename == "repair_attempt":
+                repair_events += 1
+            elif ename == "breaker_trip":
+                breakers += 1
+            elif ename == "review_return":
+                review_returns += 1
+            elif ename == "review_pass":
+                review_passes += 1
+            elif ename == "escaped_defect":
+                defect_events += 1
+            elif ename == "task_completed":
+                completed_events += 1
+                if dt is not None:
+                    ev_completed_dt = dt
+                ev_risk = ev_risk or str(det.get("risk_level") or "")
+                ev_commit = ev_commit or str(det.get("commit_sha") or "")
+                if isinstance(det.get("repair_attempts"), int):
+                    ev_repair_max = max(ev_repair_max, int(det["repair_attempts"]))
+            if isinstance(det.get("domains"), list):
+                for d in det["domains"]:
+                    ds = str(d or "").strip()
+                    if ds and ds not in ev_domains:
+                        ev_domains.append(ds)
+            if isinstance(det.get("domain"), str) and det["domain"].strip():
+                ds = det["domain"].strip()
+                if ds not in ev_domains:
+                    ev_domains.append(ds)
+            if not ev_risk and isinstance(det.get("risk_level"), str) and det["risk_level"].strip():
+                ev_risk = det["risk_level"].strip()
+
+        for r in t_entries:
+            dt = _parse_iso_dt(r.get("ts"))
+            if dt is not None:
+                all_dts.append(dt)
+
+        repairs = max(
+            repair_events,
+            ev_repair_max,
+            int(final_telem.get("repair_attempts") or 0),
         )
-    return "\n".join(lines)
+        defects = max(defect_events, int(final_telem.get("escaped_defects") or 0))
+
+        risk_level = (
+            ev_risk
+            or str(final_art.get("risk_level") or "")
+            or str(task_art.get("risk_level") or "")
+            or str(meta.get("riskLevel") or "")
+            or "UNKNOWN"
+        )
+
+        domains: list[str] = []
+        for candidate_list in (ev_domains, gate_art.get("domains") or [], meta.get("domains") or []):
+            if isinstance(candidate_list, list):
+                for d in candidate_list:
+                    ds = str(d or "").strip()
+                    if ds and ds not in domains:
+                        domains.append(ds)
+        if not domains and isinstance(task_art.get("boundaries"), list):
+            domains = _domains_for_boundaries([str(b) for b in task_art["boundaries"]], config)
+        if not domains:
+            domains = ["UNKNOWN"]
+
+        # Review return calculation
+        eff_review_passes = review_passes
+        if eff_review_passes == 0:
+            rv_status = str(review_art.get("status") or "").upper()
+            rv_verdict = str(review_art.get("verdict") or "").upper()
+            if rv_verdict in {"PASS", "NEEDS_HUMAN"} and rv_status != "NOT_APPLICABLE":
+                eff_review_passes = 1
+            elif completed_events > 0 and risk_level in {"L2", "L3"} and rv_status != "NOT_APPLICABLE":
+                eff_review_passes = 1
+        total_reviews = review_returns + eff_review_passes
+        review_return_pct = round((review_returns / total_reviews * 100.0), 2) if total_reviews > 0 else None
+
+        is_completed = bool(completed_events > 0 or final_art.get("status") == "PASS" or meta.get("status") == "DONE")
+        has_eval_signal = bool((gate_pass + gate_fail) > 0 or is_completed or repairs > 0 or review_returns > 0 or breakers > 0)
+        if has_eval_signal:
+            fp = (gate_fail == 0) and (repairs == 0) and (review_returns == 0) and (breakers == 0)
+            if final_telem.get("first_pass") is False:
+                fp = False
+            first_pass: bool | None = fp
+            first_pass_pct: float | None = 100.0 if fp else 0.0
+        else:
+            first_pass = None
+            first_pass_pct = None
+
+        # Cycle Time calculation
+        start_dt = (
+            _parse_iso_dt(meta.get("startedAt"))
+            or _parse_iso_dt(meta.get("claimedAt"))
+            or _parse_iso_dt(task_art.get("created_at"))
+            or (min(all_dts) if all_dts else None)
+        )
+        end_dt = (
+            _parse_iso_dt(meta.get("completedAt"))
+            or ev_completed_dt
+            or (_parse_iso_dt(final_art.get("created_at")) if is_completed else None)
+        )
+        if start_dt is not None and end_dt is not None and end_dt >= start_dt:
+            cycle_time_seconds: float | None = round((end_dt - start_dt).total_seconds(), 2)
+        else:
+            cycle_time_seconds = None
+
+        alert = "HIGH_CTX" if max_ctx >= critical_ctx else ("WARN_CTX" if max_ctx >= warn_ctx else "-")
+        commit_sha = (
+            ev_commit
+            or str(final_art.get("commit_sha") or "")
+            or str(meta.get("commit") or "")
+            or None
+        )
+
+        by_task_rows.append(
+            {
+                "task_id": tid,
+                "turns": len(t_entries),
+                "sessions": len(sessions_set) if sessions_set else (1 if t_entries else 0),
+                "_sessions": sessions_set,
+                "max_ctx": max_ctx,
+                "in_tokens": in_tok,
+                "cache_read_tokens": crd_tok,
+                "hit_pct": hit_pct,
+                "out_tokens": out_tok,
+                "first_pass": first_pass,
+                "first_pass_pct": first_pass_pct,
+                "repairs": repairs,
+                "breakers": breakers,
+                "_review_returns": review_returns,
+                "_total_reviews": total_reviews,
+                "review_return_pct": review_return_pct,
+                "est_cost": est_cost,
+                "est_cost_display": _fmt_cost(est_cost),
+                "defects": defects,
+                "cycle_time_seconds": cycle_time_seconds,
+                "alert": alert,
+                "risk_level": risk_level,
+                "domains": domains,
+                "models": sorted({str(r.get("model") or "unknown") for r in t_entries}),
+                "commit_sha": commit_sha,
+                "run_dir": run_info["run_dir"],
+                "final_evidence_path": run_info["final_path"],
+            }
+        )
+
+    # Group by domain and risk
+    domain_buckets: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    risk_buckets: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for row in by_task_rows:
+        for d in row["domains"]:
+            domain_buckets[d].append(row)
+        risk_buckets[row["risk_level"]].append(row)
+
+    by_domain = [
+        _aggregate_group(d, domain_buckets[d], warn_ctx=warn_ctx, critical_ctx=critical_ctx)
+        for d in sorted(domain_buckets.keys())
+    ]
+    by_risk = [
+        _aggregate_group(rk, risk_buckets[rk], warn_ctx=warn_ctx, critical_ctx=critical_ctx)
+        for rk in sorted(risk_buckets.keys())
+    ]
+    overall = _aggregate_group("ALL", by_task_rows, warn_ctx=warn_ctx, critical_ctx=critical_ctx)
+
+    # Strip internal scratch keys from returned rows
+    clean_tasks = [{k: v for k, v in r.items() if not k.startswith("_")} for r in by_task_rows]
+    return {
+        "pricing": {
+            "version": eff_pricing.get("version"),
+            "effective_date": eff_pricing.get("effective_date"),
+            "currency": eff_pricing.get("currency", "USD"),
+        },
+        "by_task": clean_tasks,
+        "by_domain": by_domain,
+        "by_risk": by_risk,
+        "overall": overall,
+    }
+
+
+def _render_task_table(rows: list[dict[str, Any]]) -> list[str]:
+    lines = [
+        "TASK           TURNS  SESS  MAX_CTX  IN(NEW)  CACHE_RD  HIT%   OUT     First-Pass%  Repairs  Breakers  Review Return%  Est.Cost  Defects  Cycle Time  ALERT     FINAL_JSON",
+        "-------------  -----  ----  -------  -------  --------  -----  ------  -----------  -------  --------  --------------  --------  -------  ----------  --------  ----------",
+    ]
+    for r in rows:
+        lines.append(
+            f"{str(r['task_id']):<13}  {int(r['turns']):<5}  {int(r['sessions']):<4}  {_fmt(int(r['max_ctx'])):<7}  "
+            f"{_fmt(int(r['in_tokens'])):<7}  {_fmt(int(r['cache_read_tokens'])):<8}  {float(r['hit_pct']):>4.1f}%  "
+            f"{_fmt(int(r['out_tokens'])):<6}  {_fmt_pct(r['first_pass_pct']):<11}  {int(r['repairs']):<7}  "
+            f"{int(r['breakers']):<8}  {_fmt_pct(r['review_return_pct']):<14}  {str(r['est_cost_display']):<8}  "
+            f"{int(r['defects']):<7}  {_fmt_duration(r['cycle_time_seconds']):<10}  {str(r['alert']):<8}  "
+            f"{str(r.get('final_evidence_path') or '-')}"
+        )
+    return lines
+
+
+def _render_group_table(label: str, rows: list[dict[str, Any]]) -> list[str]:
+    lines = [
+        f"{label:<13}  TASKS  TURNS  SESS  MAX_CTX  IN(NEW)  CACHE_RD  HIT%   OUT     First-Pass%  Repairs  Breakers  Review Return%  Est.Cost  Defects  Cycle Time  FINAL_JSON",
+        "-------------  -----  -----  ----  -------  -------  --------  -----  ------  -----------  -------  --------  --------------  --------  -------  ----------  ----------",
+    ]
+    for r in rows:
+        ev_list = r.get("final_evidence_paths") or []
+        ev_str = ", ".join(ev_list) if ev_list else "-"
+        lines.append(
+            f"{str(r['group']):<13}  {int(r['tasks']):<5}  {int(r['turns']):<5}  {int(r['sessions']):<4}  {_fmt(int(r['max_ctx'])):<7}  "
+            f"{_fmt(int(r['in_tokens'])):<7}  {_fmt(int(r['cache_read_tokens'])):<8}  {float(r['hit_pct']):>4.1f}%  "
+            f"{_fmt(int(r['out_tokens'])):<6}  {_fmt_pct(r['first_pass_pct']):<11}  {int(r['repairs']):<7}  "
+            f"{int(r['breakers']):<8}  {_fmt_pct(r['review_return_pct']):<14}  {str(r['est_cost_display']):<8}  "
+            f"{int(r['defects']):<7}  {_fmt_duration(r['cycle_time_seconds']):<10}  {ev_str}"
+        )
+    return lines
+
+
+def format_dora_summary(report: dict[str, Any], *, group_by: str = "task") -> str:
+    mode = str(group_by or "task").strip().lower()
+    if mode not in VALID_GROUP_BY:
+        raise ValueError(f"Unsupported group_by: {group_by!r}; expected one of {sorted(VALID_GROUP_BY)}")
+    tasks = report.get("by_task") or []
+    if not tasks:
+        return "No telemetry entries recorded."
+
+    sections: list[str] = []
+    if mode in {"task", "all"}:
+        sections.extend(_render_task_table(tasks))
+    if mode in {"domain", "all"}:
+        if sections:
+            sections.append("")
+        sections.extend(_render_group_table("DOMAIN", report.get("by_domain") or []))
+    if mode in {"risk", "all"}:
+        if sections:
+            sections.append("")
+        sections.extend(_render_group_table("RISK", report.get("by_risk") or []))
+
+    overall = report.get("overall") or {}
+    sections.append(
+        f"\nTOTAL: tasks={overall.get('tasks', 0)} turns={overall.get('turns', 0)} "
+        f"First-Pass%={_fmt_pct(overall.get('first_pass_pct'))} Repairs={overall.get('repairs', 0)} "
+        f"Breakers={overall.get('breakers', 0)} Review Return%={_fmt_pct(overall.get('review_return_pct'))} "
+        f"Est.Cost={overall.get('est_cost_display', 'UNKNOWN')} Defects={overall.get('defects', 0)} "
+        f"Cycle Time={_fmt_duration(overall.get('cycle_time_seconds'))}"
+    )
+    return "\n".join(sections)
+
+
+def summarize(
+    entries: list[dict[str, Any]],
+    *,
+    warn_ctx: int = 150_000,
+    critical_ctx: int = 180_000,
+    root: Path | None = None,
+    events: list[dict[str, Any]] | None = None,
+    group_by: str = "task",
+    task_filter: str | None = None,
+) -> str:
+    if not entries and not events and root is None:
+        return "No telemetry entries recorded."
+    report = compute_dora_summary(
+        root=root,
+        entries=entries,
+        events=events,
+        warn_ctx=warn_ctx,
+        critical_ctx=critical_ctx,
+        task_filter=task_filter,
+    )
+    return format_dora_summary(report, group_by=group_by)
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, default=DEFAULT_ROOT)
     sub = parser.add_subparsers(dest="cmd")
-    sub.add_parser("summary")
+
+    p_sum = sub.add_parser("summary")
+    p_sum.add_argument("--group-by", choices=sorted(VALID_GROUP_BY), default="task")
+    p_sum.add_argument("--task", default="")
+    p_sum.add_argument("--json", action="store_true")
+
     p_start = sub.add_parser("start")
     p_start.add_argument("task_id")
     p_start.add_argument("--role", default="main")
+    p_start.add_argument("--conversation-id", default="")
+
+    p_bind = sub.add_parser("bind-session")
+    p_bind.add_argument("conversation_id")
+    p_bind.add_argument("--task", required=True)
+    p_bind.add_argument("--role", default="main")
+    p_bind.add_argument("--json", action="store_true")
+
     sub.add_parser("stop")
 
     p_budget = sub.add_parser("budget")
@@ -740,6 +1579,17 @@ def main(argv: list[str] | None = None) -> int:
     p_reset.add_argument("--reason", default="")
     p_reset.add_argument("--json", action="store_true")
 
+    p_def = sub.add_parser("record-defect")
+    p_def.add_argument("task_pos", nargs="?", default="")
+    p_def.add_argument("--task", default="")
+    p_def.add_argument("--category", required=True)
+    p_def.add_argument("--note", default="")
+    p_def.add_argument("--severity", default="")
+    p_def.add_argument("--domain", default="")
+    p_def.add_argument("--risk", default="")
+    p_def.add_argument("--commit", default="")
+    p_def.add_argument("--json", action="store_true")
+
     args = parser.parse_args(argv)
     budget_cfg = load_config(args.root).get("budget") or {}
     warn_ctx = int(budget_cfg.get("warnCtxTokens", 150_000))
@@ -750,7 +1600,16 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.cmd == "start":
             set_active_task(args.root, args.task_id, args.role)
+            if args.conversation_id.strip():
+                register_conversation(args.root, args.conversation_id.strip(), args.task_id, args.role, source="start")
             print(f"Started telemetry marker: {args.task_id} ({args.role})")
+            return 0
+        if args.cmd == "bind-session":
+            entry = register_conversation(args.root, args.conversation_id, args.task, args.role, source="bind-session")
+            if args.json:
+                print(json.dumps({"conversation_id": args.conversation_id, **entry}, ensure_ascii=False, indent=2))
+            else:
+                print(f"Bound session {args.conversation_id} -> {entry['task_id']} ({entry['role']})")
             return 0
         if args.cmd == "stop":
             clear_active_task(args.root)
@@ -796,11 +1655,43 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 print(f"Reset repair breaker for {args.task_id}")
             return 0
+        if args.cmd == "record-defect":
+            eff_task = (args.task or args.task_pos or "").strip()
+            if not eff_task:
+                raise ValueError("Missing required --task <ID> for record-defect")
+            res = record_defect(
+                args.root,
+                eff_task,
+                category=args.category,
+                note=args.note,
+                severity=args.severity,
+                commit_sha=args.commit,
+                domain=args.domain,
+                risk_level=args.risk,
+            )
+            if args.json:
+                print(json.dumps(res, ensure_ascii=False, indent=2))
+            else:
+                print(f"Recorded defect for {res['task_id']} [{res['category']}]: {res['note'] or '-'}")
+            return 0
+        if args.cmd == "summary":
+            report = compute_dora_summary(
+                args.root,
+                warn_ctx=warn_ctx,
+                critical_ctx=critical_ctx,
+                task_filter=args.task.strip() or None,
+            )
+            if args.json:
+                print(json.dumps(report, ensure_ascii=False, indent=2))
+            else:
+                print(format_dora_summary(report, group_by=args.group_by))
+            return 0
     except (OSError, ValueError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
 
-    print(summarize(load_entries(args.root), warn_ctx=warn_ctx, critical_ctx=critical_ctx))
+    report = compute_dora_summary(args.root, warn_ctx=warn_ctx, critical_ctx=critical_ctx)
+    print(format_dora_summary(report, group_by="task"))
     return 0
 
 
