@@ -19,6 +19,7 @@ from harness_common import DEFAULT_ROOT, atomic_write_text  # noqa: E402
 
 TASK_TAG_RE = re.compile(r"\[TASK:([A-Za-z0-9_-]+)\](?:\[ROLE:([A-Za-z0-9_-]+)\])?")
 LEDGER_REL = Path(".cache") / "telemetry" / "ledger.jsonl"
+EVENTS_REL = Path(".cache") / "telemetry" / "events.jsonl"
 ACTIVE_REL = Path(".cache") / "telemetry" / "active-task.json"
 
 
@@ -48,6 +49,48 @@ def clear_active_task(root: Path) -> None:
     path = root / ACTIVE_REL
     if path.is_file():
         path.unlink()
+
+
+def record_event(
+    root: Path,
+    event_type: str,
+    *,
+    task_id: str | None = None,
+    details: dict[str, Any] | None = None,
+) -> Path:
+    """Append a structured harness telemetry event to .cache/telemetry/events.jsonl."""
+    active = read_active_task(root)
+    eff_task = task_id or (str(active["task_id"]) if active else "unassigned")
+    row: dict[str, Any] = {
+        "ts": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+        "event": str(event_type),
+        "task_id": eff_task,
+    }
+    if details:
+        row["details"] = dict(details)
+    out = root / EVENTS_REL
+    out.parent.mkdir(parents=True, exist_ok=True)
+    with out.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps(row, ensure_ascii=False) + "\n")
+    return out
+
+
+def load_events(root: Path) -> list[dict[str, Any]]:
+    path = root / EVENTS_REL
+    if not path.is_file():
+        return []
+    rows: list[dict[str, Any]] = []
+    for line in path.read_text(encoding="utf-8-sig").splitlines():
+        s = line.strip()
+        if not s:
+            continue
+        try:
+            obj = json.loads(s)
+        except ValueError:
+            continue
+        if isinstance(obj, dict) and "event" in obj:
+            rows.append(obj)
+    return rows
 
 
 def tail_transcript_budget(transcript_path: Path, *, tail_bytes: int = 262_144) -> tuple[int, int]:

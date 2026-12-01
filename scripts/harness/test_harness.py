@@ -17,6 +17,7 @@ import io
 import json
 import os
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -244,42 +245,7 @@ class BaselineKnownDefectBoundariesTests(_SandboxMixin, unittest.TestCase):
         self.assertEqual(root_unittest.returncode, 5)
         self.assertIn("Ran 0 tests", root_unittest.stderr)
 
-    def test_baseline_verify_router_known_defects(self):
-        """Pin verify_router baseline gaps scheduled for H1-03."""
-        # 1. Domain checks are selected but not executed (fake completion gate).
-        (self.root / "apps" / "web").mkdir(parents=True, exist_ok=True)
-        (self.root / "apps" / "web" / "app.ts").write_text("export const x = 1;\n", encoding="utf-8")
-        rep_domain = verify_router.evaluate_completion_gate(self.root)
-        self.assertEqual(rep_domain["domains"], ["frontend"])
-        self.assertTrue(rep_domain["passed"])
-        self.assertEqual(rep_domain["issues"], [])
-
-        # 2. contractSync mismatch emits a warning only; gate still passes.
-        (self.root / "protocols").mkdir(parents=True, exist_ok=True)
-        (self.root / "protocols" / "demo.proto").write_text('syntax = "proto3";\n', encoding="utf-8")
-        rep_contract = verify_router.evaluate_completion_gate(self.root)
-        self.assertTrue(rep_contract["passed"])
-        self.assertTrue(any(w.startswith("contract-sync:") for w in rep_contract["warnings"]))
-
-        # 3. Substring '"spec" in deleted.lower()' false-flags non-test files like inspector.ts.
-        (self.root / "src").mkdir(parents=True, exist_ok=True)
-        inspector = self.root / "src" / "inspector.ts"
-        inspector.write_text("export const inspect = () => true;\n", encoding="utf-8")
-        self._git("add", "--", "src/inspector.ts")
-        self._git("-c", "user.name=Test", "-c", "user.email=t@e.invalid", "-c", "commit.gpgsign=false", "commit", "-qm", "add inspector")
-        inspector.unlink()
-        rep_spec = verify_router.evaluate_completion_gate(self.root)
-        self.assertFalse(rep_spec["passed"])
-        self.assertIn("anti-cheat: test file deleted (src/inspector.ts)", rep_spec["issues"])
-
-        # 4. Untracked new test files with test.skip are missed by git diff anti-cheat scan.
-        self._git("checkout", "--", "src/inspector.ts")
-        (self.root / "apps" / "web" / "app.ts").unlink()
-        (self.root / "protocols" / "demo.proto").unlink()
-        (self.root / "tests" / "untracked_new.test.ts").write_text("test.skip('hidden', () => {});\n", encoding="utf-8")
-        rep_untracked = verify_router.evaluate_completion_gate(self.root)
-        self.assertTrue(rep_untracked["passed"])
-        self.assertEqual(rep_untracked["issues"], [])
+    # Note: H1-03 resolved the baseline verify_router defects; see CompletionGateAndRouterTests below.
 
     # Note: H1-01 resolved the baseline task_ledger defects; see TaskLedgerStateMachineTests below.
 
@@ -1566,6 +1532,482 @@ class TaskLedgerStateMachineTests(_SandboxMixin, unittest.TestCase):
         self.assertEqual(task_ledger.get_task_status(self.root, "IDEM-01")["status"], "DONE")
         with self.assertRaises(ValueError):
             task_ledger.recover_task(self.root, "IDEM-01")
+
+
+class CompletionGateAndRouterTests(_SandboxMixin, unittest.TestCase):
+    """H1-03 tests for real domain check execution, contractSync hard block, anti-cheat, baseline ratchet, humanGateWatchPaths, and OSS batching."""
+
+    def _copy_schemas(self) -> None:
+        dst = self.root / ".ai" / "schemas"
+        dst.mkdir(parents=True, exist_ok=True)
+        for name in ("evidence.schema.json", "review-report.schema.json"):
+            (dst / name).write_text(
+                (TEMPLATE_ROOT / ".ai" / "schemas" / name).read_text(encoding="utf-8"),
+                encoding="utf-8",
+            )
+
+    def _set_domain_checks(self, domain: str, checks: list[object]) -> None:
+        cfg = json.loads((self.root / "harness.config.json").read_text(encoding="utf-8"))
+        cfg["domains"][domain]["checks"] = checks
+        (self.root / "harness.config.json").write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+
+    def test_domain_checks_real_execution_multi_language_and_strict_domains(self):
+        self._copy_schemas()
+        # 1. Python domain with real unittest check (fail -> gate FAIL + gate.json + telemetry; pass -> gate PASS + telemetry).
+        (self.root / "pyproject.toml").write_text("[project]\nname='sandbox'\nversion='0.1.0'\n", encoding="utf-8")
+        (self.root / "services" / "model-adapters" / "tests").mkdir(parents=True, exist_ok=True)
+        (self.root / "services" / "model-adapters" / "app.py").write_text("def add(a, b):\n    return a - b\n", encoding="utf-8")
+        (self.root / "services" / "model-adapters" / "tests" / "test_app.py").write_text(
+            "import sys, unittest\n"
+            "from pathlib import Path\n"
+            "sys.path.insert(0, str(Path(__file__).resolve().parents[1]))\n"
+            "import app\n"
+            "class T(unittest.TestCase):\n"
+            "    def test_add(self):\n"
+            "        self.assertEqual(app.add(1, 2), 3)\n",
+            encoding="utf-8",
+        )
+        self._set_domain_checks(
+            "python",
+            ['python -m unittest discover -s services/model-adapters/tests -p "test_*.py"'],
+        )
+        self._git("add", "--", "pyproject.toml", "harness.config.json")
+        self._git("-c", "user.name=Test", "-c", "user.email=t@e.invalid", "-c", "commit.gpgsign=false", "commit", "-qm", "py setup")
+
+        out_fail = io.StringIO()
+        err_fail = io.StringIO()
+        with contextlib.redirect_stdout(out_fail), contextlib.redirect_stderr(err_fail):
+            rc_fail = verify_router.main(["--root", str(self.root), "--gate", "--task", "PY-01", "--json"])
+        self.assertNotEqual(rc_fail, 0)
+        rep_fail = json.loads(out_fail.getvalue())
+        self.assertFalse(rep_fail["passed"])
+        self.assertEqual(rep_fail["domains"], ["python"])
+        py_checks = rep_fail["domain_results"]["python"]["checks"]
+        self.assertEqual(len(py_checks), 1)
+        self.assertEqual(py_checks[0]["returncode"], 1)
+        self.assertIn(".cache/logs/", py_checks[0]["log_relpath"])
+        self.assertTrue((self.root / py_checks[0]["log_relpath"]).is_file())
+        gate_ev_fail = evidence.read_evidence(self.root, "PY-01", "gate")
+        self.assertEqual(gate_ev_fail["status"], "FAIL")
+
+        # Fix Python production code -> gate PASS + telemetry gate_pass event.
+        (self.root / "services" / "model-adapters" / "app.py").write_text("def add(a, b):\n    return a + b\n", encoding="utf-8")
+        out_pass = io.StringIO()
+        with contextlib.redirect_stdout(out_pass):
+            rc_pass = verify_router.main(["--root", str(self.root), "--gate", "--task", "PY-01", "--json"])
+        self.assertEqual(rc_pass, 0)
+        rep_pass = json.loads(out_pass.getvalue())
+        self.assertTrue(rep_pass["passed"])
+        gate_ev_pass = evidence.read_evidence(self.root, "PY-01", "gate", verify_worktree=True)
+        self.assertEqual(gate_ev_pass["status"], "PASS")
+        ev_rows = telemetry.load_events(self.root)
+        self.assertEqual([r["event"] for r in ev_rows], ["gate_fail", "gate_pass"])
+
+        # 2. Simulated TS type error and Rust compile error via active domain checks fail closed.
+        (self.root / "package.json").write_text('{"name":"sandbox"}\n', encoding="utf-8")
+        (self.root / "apps" / "web").mkdir(parents=True, exist_ok=True)
+        (self.root / "apps" / "web" / "app.ts").write_text("export const x: number = 'bad';\n", encoding="utf-8")
+        (self.root / "tests" / "e2e").mkdir(parents=True, exist_ok=True)
+        (self.root / "tests" / "e2e" / "app.spec.ts").write_text("test('x', () => { expect(1).toBe(1); });\n", encoding="utf-8")
+        self._set_domain_checks(
+            "frontend",
+            [[sys.executable, "-c", "import sys; print('apps/web/app.ts(1,14): error TS2322: Type string is not assignable to number'); sys.exit(2)"]],
+        )
+        rep_ts = verify_router.evaluate_completion_gate(self.root)
+        self.assertFalse(rep_ts["passed"])
+        self.assertTrue(any("frontend" in i for i in rep_ts["issues"]))
+
+        (self.root / "apps" / "web" / "app.ts").unlink()
+        (self.root / "tests" / "e2e" / "app.spec.ts").unlink()
+        (self.root / "package.json").unlink()
+
+        (self.root / "Cargo.toml").write_text("[package]\nname='sandbox'\nversion='0.1.0'\n", encoding="utf-8")
+        (self.root / "crates" / "core" / "src").mkdir(parents=True, exist_ok=True)
+        (self.root / "crates" / "core" / "src" / "lib.rs").write_text("pub fn bad() -> i32 { \"nope\" }\n#[test]\nfn ok() { assert_eq!(1, 1); }\n", encoding="utf-8")
+        self._set_domain_checks(
+            "rust",
+            [[sys.executable, "-c", "import sys; print('error[E0308]: mismatched types'); sys.exit(101)"]],
+        )
+        rep_rs = verify_router.evaluate_completion_gate(self.root)
+        self.assertFalse(rep_rs["passed"])
+        self.assertTrue(any("rust" in i for i in rep_rs["issues"]))
+        (self.root / "crates" / "core" / "src" / "lib.rs").unlink()
+        (self.root / "Cargo.toml").unlink()
+
+        # 3. Domain without manifest reports SKIPPED_NO_MANIFEST, and fails under strict_domains=True.
+        (self.root / "go_only_marker.txt").unlink(missing_ok=True)
+        (self.root / "services" / "gateway").mkdir(parents=True, exist_ok=True)
+        (self.root / "services" / "gateway" / "srv.go").write_text("package main\n", encoding="utf-8")
+        (self.root / "services" / "gateway" / "srv_test.go").write_text("package main\n", encoding="utf-8")
+        rep_noman = verify_router.evaluate_completion_gate(self.root)
+        self.assertEqual(rep_noman["domain_results"]["go"]["status"], "SKIPPED_NO_MANIFEST")
+        rep_strict = verify_router.evaluate_completion_gate(self.root, strict_domains=True)
+        self.assertFalse(rep_strict["passed"])
+        self.assertTrue(any("go" in i and "manifest" in i for i in rep_strict["issues"]))
+
+        # 4. Unknown path is NOT silently ignored (fans out to all domains and records unknown_paths).
+        (self.root / "services" / "gateway" / "srv.go").unlink()
+        (self.root / "services" / "gateway" / "srv_test.go").unlink()
+        (self.root / "mystery.custom").write_text("hello\n", encoding="utf-8")
+        rep_unk = verify_router.evaluate_completion_gate(self.root)
+        self.assertIn("mystery.custom", rep_unk["unknown_paths"])
+        self.assertEqual(set(rep_unk["domains"]), {"frontend", "rust", "python", "contracts", "go", "persistence"})
+
+        # 5. Active domain with empty checks or shell operators fails closed.
+        (self.root / "mystery.custom").unlink()
+        self._set_domain_checks("python", [])
+        rep_empty = verify_router.evaluate_completion_gate(self.root)
+        self.assertFalse(rep_empty["passed"])
+        self._set_domain_checks("python", ["echo ok && echo bad"])
+        rep_shell = verify_router.evaluate_completion_gate(self.root)
+        self.assertFalse(rep_shell["passed"])
+
+    def test_contract_sync_hard_block_and_human_gate_watch_paths(self):
+        self._copy_schemas()
+        tpl_cfg = harness_common.load_config(TEMPLATE_ROOT)
+        watch_paths = tpl_cfg.get("humanGateWatchPaths") or []
+        for expected in ("deny.toml", "docs/adr/", "Cargo.toml", "package.json", "go.mod"):
+            self.assertIn(expected, watch_paths)
+
+        # Changing protocols/*.proto without generated bindings MUST hard-block (issues, exit != 0).
+        (self.root / "protocols").mkdir(parents=True, exist_ok=True)
+        (self.root / "protocols" / "demo.proto").write_text('syntax = "proto3";\n', encoding="utf-8")
+        rep_bad = verify_router.evaluate_completion_gate(self.root)
+        self.assertFalse(rep_bad["passed"])
+        self.assertTrue(any("contract-sync" in i for i in rep_bad["issues"]))
+
+        # Regenerating protocol bindings satisfies contractSync.
+        (self.root / "packages" / "protocol").mkdir(parents=True, exist_ok=True)
+        (self.root / "packages" / "protocol" / "demo.ts").write_text("export const PROTO = 1;\n", encoding="utf-8")
+        rep_ok = verify_router.evaluate_completion_gate(self.root)
+        self.assertFalse(any("contract-sync" in i for i in rep_ok["issues"]))
+        self.assertFalse(rep_ok["humanGatesRequired"])
+
+        # Modifying docs/notes.md does NOT trigger humanGatesRequired.
+        (self.root / "docs").mkdir(exist_ok=True)
+        (self.root / "docs" / "notes.md").write_text("# Notes\n", encoding="utf-8")
+        self.assertFalse(verify_router.evaluate_completion_gate(self.root)["humanGatesRequired"])
+
+        # Modifying deny.toml / docs/adr/* / Cargo.toml triggers humanGatesRequired=True in report & gate.json.
+        (self.root / "docs" / "adr").mkdir(parents=True, exist_ok=True)
+        (self.root / "docs" / "adr" / "0001-storage.md").write_text("# ADR 1\n", encoding="utf-8")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = verify_router.main(["--root", str(self.root), "--gate", "--task", "HG-01", "--json"])
+        self.assertEqual(rc, 0)
+        rep_hg = json.loads(out.getvalue())
+        self.assertTrue(rep_hg["humanGatesRequired"])
+        self.assertIn("docs/adr/0001-storage.md", rep_hg["humanGatePaths"])
+        gate_ev = evidence.read_evidence(self.root, "HG-01", "gate")
+        self.assertTrue(gate_ev["human_gates_required"])
+
+    def test_anti_cheat_precise_test_matching_untracked_and_suppression_markers(self):
+        # 1. Deleting non-test files with 'spec' substring MUST NOT trigger deleted-test anti-cheat.
+        (self.root / "src").mkdir(exist_ok=True)
+        (self.root / "crates" / "core" / "src").mkdir(parents=True, exist_ok=True)
+        (self.root / "src" / "inspector.ts").write_text("export const inspect = () => true;\n", encoding="utf-8")
+        (self.root / "crates" / "core" / "src" / "perspective.rs").write_text("pub fn p() {}\n", encoding="utf-8")
+        (self.root / ".ai" / "specs" / "DEMO-01.md").write_text("# Spec DEMO-01\n", encoding="utf-8")
+        self._git("add", "--", "src/inspector.ts", "crates/core/src/perspective.rs", ".ai/specs/DEMO-01.md")
+        self._git("-c", "user.name=Test", "-c", "user.email=t@e.invalid", "-c", "commit.gpgsign=false", "commit", "-qm", "spec-substr files")
+
+        (self.root / "src" / "inspector.ts").unlink()
+        (self.root / "crates" / "core" / "src" / "perspective.rs").unlink()
+        (self.root / ".ai" / "specs" / "DEMO-01.md").unlink()
+        rep_non_test = verify_router.evaluate_completion_gate(self.root)
+        self.assertFalse(any("test file deleted" in i for i in rep_non_test["issues"]))
+
+        self._git("checkout", "--", "src/inspector.ts", "crates/core/src/perspective.rs", ".ai/specs/DEMO-01.md")
+
+        # 2. Deleting real test files MUST fail closed.
+        (self.root / "tests" / "sample.test.ts").unlink()
+        rep_del_ts = verify_router.evaluate_completion_gate(self.root)
+        self.assertFalse(rep_del_ts["passed"])
+        self.assertTrue(any("test file deleted (tests/sample.test.ts)" in i for i in rep_del_ts["issues"]))
+        self._git("checkout", "--", "tests/sample.test.ts")
+
+        # 3. Untracked new test file with test.skip & untracked source file with # noqa MUST fail closed.
+        (self.root / "tests" / "untracked_new.test.ts").write_text("test.skip('hidden', () => {});\n", encoding="utf-8")
+        rep_untr_test = verify_router.evaluate_completion_gate(self.root)
+        self.assertFalse(rep_untr_test["passed"])
+        self.assertTrue(any("untracked_new.test.ts" in i for i in rep_untr_test["issues"]))
+        (self.root / "tests" / "untracked_new.test.ts").unlink()
+
+        (self.root / "src" / "untracked_bad.py").write_text("x = 1  # noqa\n", encoding="utf-8")
+        rep_untr_src = verify_router.evaluate_completion_gate(self.root)
+        self.assertFalse(rep_untr_src["passed"])
+        self.assertTrue(any("untracked_bad.py" in i for i in rep_untr_src["issues"]))
+        (self.root / "src" / "untracked_bad.py").unlink()
+
+        # 4. Every new suppression/skip marker in diff is blocked.
+        bad_cases = [
+            ("tests/test_py.py", "@pytest.mark.skip(reason='later')\ndef test_x():\n    assert True\n"),
+            ("crates/core/src/lib.rs", "#[cfg(any())]\n#[test]\nfn disabled() { assert!(true); }\n"),
+            ("src/bad_eslint.ts", "// eslint-disable-next-line no-console\nexport const a = 1;\n"),
+            ("src/bad_ts_ignore.ts", "// @ts-ignore\nexport const b = 1;\n"),
+            ("src/bad_ts_expect.ts", "// @ts-expect-error\nexport const c = 1;\n"),
+            ("src/bad_noqa.py", "import os  # noqa: F401\n"),
+            ("crates/core/src/warn.rs", "#[allow(dead_code)]\npub fn unused() {}\n"),
+        ]
+        for idx, (rel, content) in enumerate(bad_cases):
+            p = self.root / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(content, encoding="utf-8")
+            self._git("add", "--", rel)
+            rep = verify_router.evaluate_completion_gate(self.root, staged_only=True)
+            self.assertFalse(rep["passed"], f"Expected marker in {rel} ({idx}) to be blocked: {rep}")
+            self.assertTrue(any("anti-cheat" in i for i in rep["issues"]), f"Expected anti-cheat issue for {rel}")
+            self._git("reset", "-q", "HEAD", "--", rel)
+            p.unlink()
+
+    def test_assertion_net_decrease_warns_and_injects_review_summary(self):
+        self._copy_schemas()
+        test_file = self.root / "tests" / "sample.test.ts"
+        test_file.write_text(
+            "test('ok', () => {\n"
+            "  expect(1).toBe(1);\n"
+            "  expect(2).toBe(2);\n"
+            "  expect(3).toBe(3);\n"
+            "});\n",
+            encoding="utf-8",
+        )
+        self._git("add", "--", "tests/sample.test.ts")
+        self._git("-c", "user.name=Test", "-c", "user.email=t@e.invalid", "-c", "commit.gpgsign=false", "commit", "-qm", "3 assertions")
+
+        # Parameterized refactor reduces explicit expect() count from 3 to 1 -> WARNING (not FAIL!) + review summary injection.
+        test_file.write_text(
+            "test('ok', () => {\n"
+            "  for (const n of [1, 2, 3]) expect(n).toBe(n);\n"
+            "});\n",
+            encoding="utf-8",
+        )
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = verify_router.main(["--root", str(self.root), "--gate", "--task", "ASSERT-01", "--json"])
+        self.assertEqual(rc, 0)
+        rep = json.loads(out.getvalue())
+        self.assertTrue(rep["passed"])
+        self.assertTrue(any("assertion-net-decrease" in w for w in rep["warnings"]))
+        self.assertTrue(any("assertion-net-decrease" in r for r in rep["reviewNotes"]))
+        gate_ev = evidence.read_evidence(self.root, "ASSERT-01", "gate")
+        self.assertEqual(gate_ev["status"], "PASS")
+        self.assertTrue(any("assertion-net-decrease" in w for w in gate_ev["warnings"]))
+        self.assertIn("assertion-net-decrease", gate_ev.get("summary", ""))
+
+    def test_baseline_ratchet_zero_new_errors_and_no_regression(self):
+        self._copy_schemas()
+        (self.root / "pyproject.toml").write_text("[project]\nname='ratchet'\nversion='0.1.0'\n", encoding="utf-8")
+        (self.root / "services" / "model-adapters" / "tests").mkdir(parents=True, exist_ok=True)
+        (self.root / "services" / "model-adapters" / "app.py").write_text("x = 1\n", encoding="utf-8")
+        (self.root / "services" / "model-adapters" / "tests" / "test_app.py").write_text(
+            "import unittest\nclass T(unittest.TestCase):\n    def test_ok(self):\n        self.assertTrue(True)\n",
+            encoding="utf-8",
+        )
+        lint_script = self.root / "scripts" / "fake_lint.py"
+        lint_script.parent.mkdir(parents=True, exist_ok=True)
+        lint_script.write_text(
+            "import sys\n"
+            "from pathlib import Path\n"
+            "lines = Path('lint_issues.txt').read_text(encoding='utf-8').splitlines()\n"
+            "for l in lines:\n"
+            "    if l.strip():\n"
+            "        print(l)\n"
+            "sys.exit(1 if any(l.strip() for l in lines) else 0)\n",
+            encoding="utf-8",
+        )
+        (self.root / "lint_issues.txt").write_text(
+            "src/legacy.py:10:1: F401 unused os\n"
+            "src/legacy.py:20:1: E501 line too long\n"
+            "Found 2 errors.\n",
+            encoding="utf-8",
+        )
+        self._set_domain_checks("python", [[sys.executable, "scripts/fake_lint.py"]])
+        self._git("add", "--", "pyproject.toml", "harness.config.json", "scripts/fake_lint.py", "lint_issues.txt", "services")
+        self._git("-c", "user.name=Test", "-c", "user.email=t@e.invalid", "-c", "commit.gpgsign=false", "commit", "-qm", "ratchet base")
+
+        # Write baseline snapshot.
+        baseline_file = self.root / ".ai" / "legacy-baseline.json"
+        with contextlib.redirect_stdout(io.StringIO()):
+            rc_wb = verify_router.main(["--root", str(self.root), "--write-baseline", str(baseline_file), "--json"])
+        self.assertEqual(rc_wb, 0)
+        self.assertTrue(baseline_file.is_file())
+
+        # Touch a python file + test file so python domain triggers cleanly.
+        (self.root / "services" / "model-adapters" / "app.py").write_text("x = 2\n", encoding="utf-8")
+        (self.root / "services" / "model-adapters" / "tests" / "test_app.py").write_text(
+            "import unittest\nclass T(unittest.TestCase):\n    def test_ok(self):\n        self.assertEqual(1, 1)\n",
+            encoding="utf-8",
+        )
+
+        # Without --baseline, legacy lint failures fail the gate.
+        self.assertFalse(verify_router.evaluate_completion_gate(self.root)["passed"])
+
+        # Same legacy issues (even shifted line numbers) pass under --baseline.
+        (self.root / "lint_issues.txt").write_text(
+            "src/legacy.py:15:1: F401 unused os\n"
+            "src/legacy.py:25:1: E501 line too long\n"
+            "Found 2 errors.\n",
+            encoding="utf-8",
+        )
+        with contextlib.redirect_stdout(io.StringIO()):
+            rc_same = verify_router.main(["--root", str(self.root), "--gate", "--baseline", str(baseline_file), "--task", "RAT-01", "--json"])
+        self.assertEqual(rc_same, 0)
+
+        # Debt reduced (2 -> 1) passes under --baseline.
+        (self.root / "lint_issues.txt").write_text("src/legacy.py:15:1: F401 unused os\nFound 1 error.\n", encoding="utf-8")
+        self.assertTrue(verify_router.evaluate_completion_gate(self.root, baseline_path=baseline_file)["passed"])
+
+        # Swapping 1 old error for 1 NEW error (count still 2!) MUST FAIL.
+        (self.root / "lint_issues.txt").write_text(
+            "src/legacy.py:15:1: F401 unused os\n"
+            "src/new.py:5:1: F841 unused var\n"
+            "Found 2 errors.\n",
+            encoding="utf-8",
+        )
+        self.assertFalse(verify_router.evaluate_completion_gate(self.root, baseline_path=baseline_file)["passed"])
+
+        # Adding duplicate occurrence of existing legacy error (2 -> 3) MUST FAIL.
+        (self.root / "lint_issues.txt").write_text(
+            "src/legacy.py:15:1: F401 unused os\n"
+            "src/legacy.py:19:1: F401 unused os\n"
+            "src/legacy.py:25:1: E501 line too long\n"
+            "Found 3 errors.\n",
+            encoding="utf-8",
+        )
+        self.assertFalse(verify_router.evaluate_completion_gate(self.root, baseline_path=baseline_file)["passed"])
+
+        # Missing or corrupt baseline file fails closed.
+        self.assertFalse(verify_router.evaluate_completion_gate(self.root, baseline_path=self.root / ".ai" / "missing.json")["passed"])
+        baseline_file.write_text("{corrupt", encoding="utf-8")
+        self.assertFalse(verify_router.evaluate_completion_gate(self.root, baseline_path=baseline_file)["passed"])
+
+    def test_prod_code_requires_tests_or_spec_test_exempt_reason(self):
+        spec_path = self.root / ".ai" / "specs" / "PROD-01.md"
+        spec_path.write_text("# Task Spec: PROD-01\n- Boundary: apps/\n", encoding="utf-8")
+        doc = task_ledger.load_tasks_doc(self.root)
+        doc["tasks"] = [{
+            "id": "PROD-01",
+            "title": "Prod test mapping",
+            "riskLevel": "L1",
+            "status": "TODO",
+            "deps": [],
+            "boundaries": ["apps/"],
+            "specPath": ".ai/specs/PROD-01.md",
+        }]
+        task_ledger.save_tasks_doc(self.root, doc)
+        self._git("add", "--", ".ai/specs/PROD-01.md", ".ai/tasks.json")
+        self._git("-c", "user.name=Test", "-c", "user.email=t@e.invalid", "-c", "commit.gpgsign=false", "commit", "-qm", "prod task")
+        task_ledger.claim_task(self.root, "PROD-01", owner="Builder")
+
+        # Modifying frontend production code without any test file fails.
+        (self.root / "apps" / "web").mkdir(parents=True, exist_ok=True)
+        (self.root / "apps" / "web" / "panel.ts").write_text("export const x = 1;\n", encoding="utf-8")
+        rep_no_test = verify_router.evaluate_completion_gate(self.root, task_id="PROD-01")
+        self.assertFalse(rep_no_test["passed"])
+        self.assertTrue(any("missing-tests" in i for i in rep_no_test["issues"]))
+
+        # Placeholder Test-Exempt-Reason: 无 or N/A still fails.
+        spec_path.write_text("# Task Spec: PROD-01\nTest-Exempt-Reason: 无\n", encoding="utf-8")
+        self.assertFalse(verify_router.evaluate_completion_gate(self.root, task_id="PROD-01")["passed"])
+
+        # Explicit non-empty Test-Exempt-Reason in Spec exempts production code change.
+        spec_path.write_text("# Task Spec: PROD-01\nTest-Exempt-Reason: Pure constant rename covered by existing suite\n", encoding="utf-8")
+        rep_exempt = verify_router.evaluate_completion_gate(self.root, task_id="PROD-01")
+        self.assertTrue(rep_exempt["passed"])
+        self.assertTrue(any("test-exempt" in w for w in rep_exempt["warnings"]))
+
+        # Without exemption, adding matching test in frontend testDirs passes.
+        spec_path.write_text("# Task Spec: PROD-01\n- Boundary: apps/\n", encoding="utf-8")
+        (self.root / "tests" / "e2e").mkdir(parents=True, exist_ok=True)
+        (self.root / "tests" / "e2e" / "panel.spec.ts").write_text("test('p', () => { expect(1).toBe(1); });\n", encoding="utf-8")
+        self.assertTrue(verify_router.evaluate_completion_gate(self.root, task_id="PROD-01")["passed"])
+
+    def test_oss_scanners_require_oss_gitleaks_batch_plan_only_and_lefthook(self):
+        self._copy_schemas()
+        # 1. --plan-only never writes gate.json or telemetry events.
+        (self.root / "apps" / "web").mkdir(parents=True, exist_ok=True)
+        (self.root / "apps" / "web" / "a.ts").write_text("export const a = 1;\n", encoding="utf-8")
+        out_plan = io.StringIO()
+        with contextlib.redirect_stdout(out_plan):
+            rc_plan = verify_router.main(["--root", str(self.root), "--plan-only", "--task", "PLAN-01"])
+        self.assertEqual(rc_plan, 0)
+        plan_obj = json.loads(out_plan.getvalue())
+        self.assertIn("frontend", plan_obj["domains"])
+        self.assertFalse(evidence.evidence_path(self.root, "PLAN-01", "gate").exists())
+        self.assertEqual(telemetry.load_events(self.root), [])
+
+        # 2. --require-oss fails directly when gitleaks/semgrep are missing.
+        (self.root / "tests" / "e2e").mkdir(parents=True, exist_ok=True)
+        (self.root / "tests" / "e2e" / "a.spec.ts").write_text("test('a', () => { expect(1).toBe(1); });\n", encoding="utf-8")
+        with patch("shutil.which", return_value=None):
+            out_req = io.StringIO()
+            err_req = io.StringIO()
+            with contextlib.redirect_stdout(out_req), contextlib.redirect_stderr(err_req):
+                rc_req = verify_router.main(["--root", str(self.root), "--gate", "--require-oss", "--task", "OSS-01", "--json"])
+            self.assertNotEqual(rc_req, 0)
+            rep_req = json.loads(out_req.getvalue())
+            self.assertFalse(rep_req["passed"])
+            self.assertTrue(any("gitleaks" in i for i in rep_req["issues"]))
+            self.assertTrue(any("semgrep" in i for i in rep_req["issues"]))
+            self.assertEqual(evidence.read_evidence(self.root, "OSS-01", "gate")["status"], "FAIL")
+
+        # 3. Non-staged gitleaks batch runs once and aggregates ALL leaks across multiple files, sanitizing secrets in gate.json.
+        (self.root / "apps" / "web" / "b.ts").write_text("export const k1 = 'sk-live-abcdef1234567890abcd';\n", encoding="utf-8")
+        (self.root / "apps" / "web" / "a.ts").write_text("export const k2 = 'ghp_1234567890abcdef1234567890';\n", encoding="utf-8")
+        (self.root / ".semgrep").mkdir(exist_ok=True)
+        (self.root / ".semgrep" / "project-rules.yml").write_text("rules: []\n", encoding="utf-8")
+
+        gitleaks_calls: list[list[str]] = []
+        real_which = shutil.which
+        real_subproc_run = subprocess.run
+
+        def fake_which(name: str) -> str | None:
+            if name in {"gitleaks", "semgrep"}:
+                return f"/usr/bin/{name}"
+            return real_which(name)
+
+        def fake_subproc_run(cmd: list[str], **kwargs):
+            exe_base = Path(cmd[0]).name.lower() if cmd else ""
+            if "gitleaks" in exe_base:
+                gitleaks_calls.append(list(cmd))
+                if "--report-path" in cmd:
+                    rpath = Path(cmd[cmd.index("--report-path") + 1])
+                    rpath.write_text(
+                        json.dumps([
+                            {"File": "apps/web/a.ts", "RuleID": "github-pat", "Match": "ghp_1234567890abcdef1234567890"},
+                            {"File": "apps/web/b.ts", "RuleID": "openai-key", "Match": "sk-live-abcdef1234567890abcd"},
+                        ]),
+                        encoding="utf-8",
+                    )
+                return subprocess.CompletedProcess(cmd, 1, stdout="apps/web/a.ts leak\napps/web/b.ts leak\n", stderr="")
+            if "semgrep" in exe_base:
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+            return real_subproc_run(cmd, **kwargs)
+
+        with patch("harness_common.shutil.which", side_effect=fake_which), \
+             patch("verify_router.shutil.which", side_effect=fake_which), \
+             patch("harness_common.subprocess.run", side_effect=fake_subproc_run):
+            out_batch = io.StringIO()
+            with contextlib.redirect_stdout(out_batch):
+                rc_batch = verify_router.main(["--root", str(self.root), "--gate", "--run-oss", "--require-oss", "--task", "OSS-02", "--json"])
+
+        self.assertNotEqual(rc_batch, 0)
+        self.assertEqual(len(gitleaks_calls), 1, f"Expected single batch gitleaks process, got {gitleaks_calls}")
+        rep_batch = json.loads(out_batch.getvalue())
+        joined_issues = "\n".join(rep_batch["issues"])
+        self.assertIn("apps/web/a.ts", joined_issues)
+        self.assertIn("apps/web/b.ts", joined_issues)
+        gate_oss = evidence.read_evidence(self.root, "OSS-02", "gate")
+        self.assertEqual(gate_oss["status"], "FAIL")
+        gate_raw = evidence.evidence_path(self.root, "OSS-02", "gate").read_text(encoding="utf-8")
+        self.assertNotIn("sk-live-abcdef1234567890abcd", gate_raw)
+        self.assertNotIn("ghp_1234567890abcdef1234567890", gate_raw)
+
+        # 4. lefthook.yml pre-commit is strictly check-only and pre-push runs --gate --run-oss --require-oss.
+        lefthook_text = (TEMPLATE_ROOT / "lefthook.yml").read_text(encoding="utf-8")
+        self.assertIn("--staged-gate --skip-domain-checks", lefthook_text)
+        self.assertIn("--gate --run-oss --require-oss", lefthook_text)
+        self.assertNotIn("stage_fixed", lefthook_text)
 
 
 if __name__ == "__main__":

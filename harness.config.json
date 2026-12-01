@@ -31,6 +31,18 @@
       "hint": "Modify schema + regenerate protocol bindings together before implementing callers."
     }
   ],
+  "humanGateWatchPaths": [
+    "package.json",
+    "pnpm-lock.yaml",
+    "Cargo.toml",
+    "Cargo.lock",
+    "pyproject.toml",
+    "uv.lock",
+    "go.mod",
+    "go.sum",
+    "deny.toml",
+    "docs/adr/"
+  ],
   "profiles": {
     "windowsDesktop": {
       "enabled": false,

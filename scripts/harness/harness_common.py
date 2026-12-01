@@ -222,6 +222,7 @@ def run_logged_command(
     tail_lines: int = 40,
     timeout: int | float = 180,
     log_root: Path | str | None = None,
+    env: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Run argv command without shell=True, persist full log to .cache/logs/, and return tail summary."""
     if isinstance(cmd, (str, bytes)) or not isinstance(cmd, Sequence):
@@ -251,6 +252,7 @@ def run_logged_command(
     output = ""
 
     try:
+        proc_env = {**os.environ, **env} if env else None
         proc = subprocess.run(
             exec_argv,
             cwd=cwd_path,
@@ -261,6 +263,7 @@ def run_logged_command(
             encoding="utf-8",
             errors="replace",
             timeout=timeout,
+            env=proc_env,
         )
         returncode = proc.returncode
         output = proc.stdout or ""

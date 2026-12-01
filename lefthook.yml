@@ -1,8 +1,10 @@
+# pre-commit is strictly check-only (never auto-format/rewrite files here, so worktree tree_hash stays intact).
+# Run auto-formatters before entering VERIFYING.
 pre-commit:
   parallel: true
   commands:
     completion-gate:
-      run: python scripts/harness/verify_router.py --staged-gate
+      run: python scripts/harness/verify_router.py --staged-gate --skip-domain-checks
     gitleaks:
       run: gitleaks protect --staged --no-banner
     semgrep:
@@ -14,4 +16,4 @@ pre-commit:
 pre-push:
   commands:
     domain-verify:
-      run: python scripts/harness/verify_router.py --gate
+      run: python scripts/harness/verify_router.py --gate --run-oss --require-oss
