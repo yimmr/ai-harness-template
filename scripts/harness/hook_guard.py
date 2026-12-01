@@ -114,8 +114,12 @@ def check_file_policy(tool_name: str, args: dict[str, Any], payload: dict[str, A
     norm = str(target).replace("/", "\\").lower()
 
     for part in SENSITIVE_PARTS:
-        if part in norm:
+        if f"\\{part}\\" in norm or norm.endswith(f"\\{part}"):
             return f"Blocked: access to sensitive path '{part}' is prohibited."
+
+    name_lower = target.name.lower()
+    if (name_lower == ".env" or name_lower.startswith(".env.")) and name_lower != ".env.example":
+        return f"Blocked: reading or writing '{target.name}' is prohibited by protectedPaths."
 
     workspaces = [Path(w) for w in payload.get("workspacePaths") or [root]]
     if any(_is_within(target, ws) for ws in workspaces):
