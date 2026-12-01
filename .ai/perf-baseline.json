@@ -1,0 +1,70 @@
+{
+  "version": 1,
+  "profile": "mediaRealtime",
+  "description": "Performance baseline and regression tolerances for native realtime audio/video, memory, SQLite migration, and window startup.",
+  "environment": {
+    "os": "windows-x86_64",
+    "cpu": "reference-8core-dev",
+    "audio_backend": "wasapi-exclusive-48khz-256frames",
+    "build_profile": "release",
+    "sample_window_seconds": 30,
+    "notes": "Baseline targets for native realtime host verification. Update baseline values only with measured justification."
+  },
+  "defaultSamplePaths": [
+    ".cache/harness/bench/sample.json",
+    ".cache/bench-results.json",
+    "target/criterion/bench-summary.json"
+  ],
+  "metrics": {
+    "audio_callback_p99_us": {
+      "unit": "us",
+      "direction": "lower_is_better",
+      "baseline": 800.0,
+      "max_regression_pct": 15.0,
+      "hard_max": 1200.0,
+      "required": true,
+      "source": "rust-criterion-audio",
+      "description": "99th percentile realtime audio callback duration in microseconds."
+    },
+    "frame_time_p95_ms": {
+      "unit": "ms",
+      "direction": "lower_is_better",
+      "baseline": 8.0,
+      "max_regression_pct": 15.0,
+      "hard_max": 14.0,
+      "required": true,
+      "source": "native-video-render",
+      "description": "95th percentile video/UI frame render latency in milliseconds."
+    },
+    "working_set_mb": {
+      "unit": "MB",
+      "direction": "lower_is_better",
+      "baseline": 180.0,
+      "max_regression_pct": 20.0,
+      "hard_max": 256.0,
+      "required": true,
+      "source": "desktop-host-sampler",
+      "description": "Steady-state native host process working set memory in megabytes."
+    },
+    "sqlite_migration_ms": {
+      "unit": "ms",
+      "direction": "lower_is_better",
+      "baseline": 40.0,
+      "max_regression_pct": 25.0,
+      "hard_max": 100.0,
+      "required": true,
+      "source": "sqlite-migration-bench",
+      "description": "Cold SQLite schema migration duration in milliseconds."
+    },
+    "window_startup_ms": {
+      "unit": "ms",
+      "direction": "lower_is_better",
+      "baseline": 650.0,
+      "max_regression_pct": 20.0,
+      "hard_max": 1000.0,
+      "required": true,
+      "source": "desktop-host-sampler",
+      "description": "Cold native window startup to first interactive paint in milliseconds."
+    }
+  }
+}
