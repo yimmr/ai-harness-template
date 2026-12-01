@@ -1,5 +1,5 @@
 {
-  "version": 1,
+  "version": 2,
   "tasks": [
     {
       "id": "DEMO-01",
@@ -10,7 +10,10 @@
       "boundaries": ["apps/", "packages/ui/", "tests/e2e/"],
       "specPath": ".ai/specs/TEMPLATE.md",
       "acceptance": "Settings panel renders without console errors; pnpm check and Playwright smoke test pass.",
-      "owner": null
+      "owner": null,
+      "baseCommit": null,
+      "specHash": null,
+      "repairAttempts": 0
     },
     {
       "id": "DEMO-02",
@@ -21,7 +24,10 @@
       "boundaries": ["protocols/", "crates/", "evals/"],
       "specPath": ".ai/specs/TEMPLATE.md",
       "acceptance": "buf lint + bindings regenerated cleanly; Promptfoo baseline evals pass; independent Reviewer PASS.",
-      "owner": null
+      "owner": null,
+      "baseCommit": null,
+      "specHash": null,
+      "repairAttempts": 0
     }
   ]
 }

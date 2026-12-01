@@ -20,8 +20,11 @@ import shlex
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import tomllib
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import patch
 
@@ -85,15 +88,57 @@ class _SandboxMixin:
 class HarnessTemplateTests(_SandboxMixin, unittest.TestCase):
 
     def test_task_ledger_dependency_lock_claim_and_complete(self):
+        # Write a concrete spec for DEMO-01 and update tasks.json in sandbox.
+        spec_rel = ".ai/specs/DEMO-01.md"
+        (self.root / spec_rel).write_text("# Task Spec: DEMO-01\n- Boundary: src/\n", encoding="utf-8")
+        doc = task_ledger.load_tasks_doc(self.root)
+        doc["tasks"][0]["specPath"] = spec_rel
+        task_ledger.save_tasks_doc(self.root, doc)
+        self._git("add", "--", spec_rel, ".ai/tasks.json")
+        self._git("-c", "user.name=Test", "-c", "user.email=t@e.invalid", "-c", "commit.gpgsign=false", "commit", "-qm", "spec")
+
         with self.assertRaises(ValueError):
-            task_ledger.claim_task(self.root, "DEMO-02")
+            task_ledger.claim_task(self.root, "DEMO-02", allow_template=True)
 
         claimed = task_ledger.claim_task(self.root, "DEMO-01", owner="main")
-        self.assertEqual(claimed["status"], "IN_PROGRESS")
+        self.assertEqual(claimed["status"], "CLAIMED")
         self.assertEqual(telemetry.read_active_task(self.root)["task_id"], "DEMO-01")
 
-        done = task_ledger.complete_task(self.root, "DEMO-01", commit_sha="abc1234")
+        task_ledger.transition_task(self.root, "DEMO-01", "IMPLEMENTING")
+        (self.root / "src").mkdir(exist_ok=True)
+        (self.root / "src" / "panel.ts").write_text("export const ok = true;\n", encoding="utf-8")
+        task_ledger.transition_task(self.root, "DEMO-01", "VERIFYING")
+
+        spec_hash = evidence.compute_spec_hash(self.root, spec_rel)
+        t1_hash = evidence.compute_worktree_tree_hash(self.root)
+        evidence.record_gate_evidence(
+            self.root,
+            "DEMO-01",
+            spec_hash=spec_hash,
+            worktree_tree_hash=t1_hash,
+            domains=["frontend"],
+            changed_paths=["src/panel.ts"],
+            items=[{"name": "frontend:check", "status": "PASS", "required": True}],
+        )
+        task_ledger.transition_task(self.root, "DEMO-01", "REVIEWING")
+        evidence.record_review_evidence(
+            self.root,
+            "DEMO-01",
+            spec_hash=spec_hash,
+            worktree_tree_hash=t1_hash,
+            verdict="PASS",
+            findings=[],
+            checked_areas=["src/panel.ts"],
+            unchecked_areas=[],
+        )
+        task_ledger.transition_task(self.root, "DEMO-01", "READY_TO_COMMIT")
+        self._git("add", "--", "src/panel.ts")
+        self._git("-c", "user.name=Test", "-c", "user.email=t@e.invalid", "-c", "commit.gpgsign=false", "commit", "-qm", "demo01")
+        sha = self._git("rev-parse", "HEAD").strip()
+
+        done = task_ledger.complete_task(self.root, "DEMO-01", commit_sha=sha)
         self.assertEqual(done["status"], "DONE")
+        self.assertEqual(done["commit"], sha)
         self.assertIsNone(telemetry.read_active_task(self.root))
 
         ready = task_ledger.unlocked_todos(self.root, task_ledger.load_tasks_doc(self.root))
@@ -236,27 +281,7 @@ class BaselineKnownDefectBoundariesTests(_SandboxMixin, unittest.TestCase):
         self.assertTrue(rep_untracked["passed"])
         self.assertEqual(rep_untracked["issues"], [])
 
-    def test_baseline_task_ledger_known_defects(self):
-        """Pin task_ledger baseline gaps scheduled for H1-01."""
-        # 1. TODO -> DONE bypass succeeds without claim, READY_TO_COMMIT, evidence, or real commit.
-        done = task_ledger.complete_task(self.root, "DEMO-01", commit_sha="deadbeef0000")
-        self.assertEqual(done["status"], "DONE")
-        archive_text = (self.root / ".ai" / "archive" / "tasks-done.jsonl").read_text(encoding="utf-8")
-        self.assertIn("DEMO-01", archive_text)
-
-        # 2. Missing single-slice lock allows multiple tasks to enter IN_PROGRESS concurrently.
-        tasks_doc = {
-            "version": 1,
-            "tasks": [
-                {"id": "SLICE-A", "title": "A", "status": "TODO", "deps": []},
-                {"id": "SLICE-B", "title": "B", "status": "TODO", "deps": []},
-            ],
-        }
-        task_ledger.save_tasks_doc(self.root, tasks_doc)
-        a = task_ledger.claim_task(self.root, "SLICE-A", owner="builder-a")
-        b = task_ledger.claim_task(self.root, "SLICE-B", owner="builder-b")
-        self.assertEqual(a["status"], "IN_PROGRESS")
-        self.assertEqual(b["status"], "IN_PROGRESS")
+    # Note: H1-01 resolved the baseline task_ledger defects; see TaskLedgerStateMachineTests below.
 
     def test_baseline_hook_guard_known_defects_and_hooks_cwd(self):
         """Pin hook_guard and .agents/hooks.json baseline gaps scheduled for H2-01 and H2-02."""
@@ -1028,6 +1053,519 @@ class EvidenceLedgerTests(_SandboxMixin, unittest.TestCase):
         self.assertTrue(rv_rep["ok"])
         self.assertTrue(rv_rep["passing"])
         self.assertEqual(rv_rep["effective_status"], "PASS")
+
+
+class TaskLedgerStateMachineTests(_SandboxMixin, unittest.TestCase):
+    """H1-01 tests for enforced task state machine, atomic lock, spec check, tree_hash, and idempotent archive."""
+
+    def _setup_tasks(self, tasks: list[dict[str, object]], *, version: int = 2) -> None:
+        (self.root / ".ai" / "schemas").mkdir(parents=True, exist_ok=True)
+        for name in ("evidence.schema.json", "review-report.schema.json"):
+            (self.root / ".ai" / "schemas" / name).write_text(
+                (TEMPLATE_ROOT / ".ai" / "schemas" / name).read_text(encoding="utf-8"),
+                encoding="utf-8",
+            )
+        for t in tasks:
+            sp = t.get("specPath")
+            if isinstance(sp, str) and sp != ".ai/specs/TEMPLATE.md":
+                p = self.root / sp
+                p.parent.mkdir(parents=True, exist_ok=True)
+                if not p.exists():
+                    p.write_text(f"# Spec {t['id']}\n- Boundary: src/\n", encoding="utf-8")
+        (self.root / ".ai" / "specs" / "TEMPLATE.md").write_text(
+            (TEMPLATE_ROOT / ".ai" / "specs" / "TEMPLATE.md").read_text(encoding="utf-8"),
+            encoding="utf-8",
+        )
+        (self.root / ".ai" / "tasks.json").write_text(
+            json.dumps({"version": version, "tasks": tasks}, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        self._git("add", "--", ".ai/tasks.json", ".ai/specs", ".ai/schemas")
+        self._git("-c", "user.name=Test", "-c", "user.email=t@e.invalid", "-c", "commit.gpgsign=false", "commit", "-qm", "setup tasks")
+
+    def _write_biz_and_commit(self, rel: str, content: str, msg: str) -> str:
+        p = self.root / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(content, encoding="utf-8")
+        self._git("add", "--", rel)
+        self._git("-c", "user.name=Test", "-c", "user.email=t@e.invalid", "-c", "commit.gpgsign=false", "commit", "-qm", msg)
+        return self._git("rev-parse", "HEAD").strip()
+
+    def test_forbidden_transitions_and_todo_to_done_blocked(self):
+        self._setup_tasks([
+            {"id": "T-L2", "title": "L2 task", "riskLevel": "L2", "status": "TODO", "deps": [], "boundaries": ["src/"], "specPath": ".ai/specs/T-L2.md", "owner": None},
+            {"id": "T-L1", "title": "L1 task", "riskLevel": "L1", "status": "TODO", "deps": [], "boundaries": ["src/"], "specPath": ".ai/specs/T-L1.md", "owner": None},
+        ])
+        head_sha = self._git("rev-parse", "HEAD").strip()
+
+        # TODO -> DONE hard-rejected via both complete_task and transition_task.
+        with self.assertRaises(ValueError):
+            task_ledger.complete_task(self.root, "T-L2", commit_sha=head_sha)
+        with self.assertRaises(ValueError):
+            task_ledger.transition_task(self.root, "T-L2", "DONE")
+        with self.assertRaises(ValueError):
+            task_ledger.transition_task(self.root, "T-L2", "READY_TO_COMMIT")
+        with self.assertRaises(ValueError):
+            task_ledger.transition_task(self.root, "T-L2", "IMPLEMENTING")
+
+        # CLAIMED -> DONE and IMPLEMENTING -> DONE hard-rejected.
+        task_ledger.claim_task(self.root, "T-L2", owner="Builder")
+        with self.assertRaises(ValueError):
+            task_ledger.complete_task(self.root, "T-L2", commit_sha=head_sha)
+        with self.assertRaises(ValueError):
+            task_ledger.transition_task(self.root, "T-L2", "REVIEWING")
+
+        task_ledger.transition_task(self.root, "T-L2", "IMPLEMENTING")
+        with self.assertRaises(ValueError):
+            task_ledger.complete_task(self.root, "T-L2", commit_sha=head_sha)
+        with self.assertRaises(ValueError):
+            task_ledger.transition_task(self.root, "T-L2", "READY_TO_COMMIT")
+
+        # VERIFYING without gate.json -> REVIEWING fails; failed/SKIPPED gate -> REVIEWING fails.
+        task_ledger.transition_task(self.root, "T-L2", "VERIFYING")
+        with self.assertRaises(ValueError):
+            task_ledger.transition_task(self.root, "T-L2", "REVIEWING")
+
+        spec_hash = evidence.compute_spec_hash(self.root, ".ai/specs/T-L2.md")
+        t_hash = evidence.compute_worktree_tree_hash(self.root)
+        evidence.record_gate_evidence(
+            self.root,
+            "T-L2",
+            spec_hash=spec_hash,
+            worktree_tree_hash=t_hash,
+            domains=["python"],
+            changed_paths=["src/a.py"],
+            items=[{"name": "unit", "status": "SKIPPED", "required": True}],
+        )
+        with self.assertRaises(ValueError):
+            task_ledger.transition_task(self.root, "T-L2", "REVIEWING")
+
+        # Valid gate PASS allows VERIFYING -> REVIEWING, but L2 cannot jump VERIFYING -> READY_TO_COMMIT without review.
+        evidence.record_gate_evidence(
+            self.root,
+            "T-L2",
+            spec_hash=spec_hash,
+            worktree_tree_hash=t_hash,
+            domains=["python"],
+            changed_paths=["src/a.py"],
+            items=[{"name": "unit", "status": "PASS", "required": True}],
+        )
+        with self.assertRaises(ValueError):
+            task_ledger.transition_task(self.root, "T-L2", "READY_TO_COMMIT")
+
+        task_ledger.transition_task(self.root, "T-L2", "REVIEWING")
+        # REVIEWING without review.json or with verdict=FAIL -> READY_TO_COMMIT fails.
+        with self.assertRaises(ValueError):
+            task_ledger.transition_task(self.root, "T-L2", "READY_TO_COMMIT")
+        evidence.record_review_evidence(
+            self.root,
+            "T-L2",
+            spec_hash=spec_hash,
+            worktree_tree_hash=t_hash,
+            verdict="FAIL",
+            findings=[{"severity": "HIGH", "title": "Bug", "description": "Broken edge"}],
+            checked_areas=["src/a.py"],
+            unchecked_areas=[],
+        )
+        with self.assertRaises(ValueError):
+            task_ledger.transition_task(self.root, "T-L2", "READY_TO_COMMIT")
+        with self.assertRaises(ValueError):
+            task_ledger.transition_task(self.root, "T-L2", "WAITING_HUMAN")
+
+        # Repair loop: REVIEWING -> IMPLEMENTING -> VERIFYING -> REVIEWING -> READY_TO_COMMIT.
+        task_ledger.transition_task(self.root, "T-L2", "IMPLEMENTING")
+        task_ledger.transition_task(self.root, "T-L2", "VERIFYING")
+        task_ledger.transition_task(self.root, "T-L2", "REVIEWING")
+        evidence.record_review_evidence(
+            self.root,
+            "T-L2",
+            spec_hash=spec_hash,
+            worktree_tree_hash=t_hash,
+            verdict="PASS",
+            findings=[],
+            checked_areas=["src/a.py"],
+            unchecked_areas=[],
+        )
+        task_ledger.transition_task(self.root, "T-L2", "READY_TO_COMMIT")
+        # Transitioning READY_TO_COMMIT -> DONE via transition_task (without complete --commit) must fail!
+        with self.assertRaises(ValueError):
+            task_ledger.transition_task(self.root, "T-L2", "DONE")
+
+        # Missing/non-existent commit fails; valid commit completes.
+        with self.assertRaises(ValueError):
+            task_ledger.complete_task(self.root, "T-L2", commit_sha="")
+        with self.assertRaises(ValueError):
+            task_ledger.complete_task(self.root, "T-L2", commit_sha="0000000deadbeef")
+
+        done = task_ledger.complete_task(self.root, "T-L2", commit_sha=head_sha)
+        self.assertEqual(done["status"], "DONE")
+        traced = evidence.trace_final_evidence(self.root, "T-L2")
+        self.assertEqual(traced["commit_sha"], head_sha)
+        # Commit archived tasks-done.jsonl from T-L2 before starting T-L1 so worktree matches commit_tree.
+        self._git("add", "--", ".ai/archive/tasks-done.jsonl")
+        self._git("-c", "user.name=Test", "-c", "user.email=t@e.invalid", "-c", "commit.gpgsign=false", "commit", "-qm", "archive t-l2")
+
+        # L1 task can advance VERIFYING -> READY_TO_COMMIT with passing gate (human_gates_required=False).
+        task_ledger.claim_task(self.root, "T-L1", owner="Builder")
+        task_ledger.transition_task(self.root, "T-L1", "IMPLEMENTING")
+        (self.root / "src").mkdir(exist_ok=True)
+        (self.root / "src" / "l1.py").write_text("X = 1\n", encoding="utf-8")
+        task_ledger.transition_task(self.root, "T-L1", "VERIFYING")
+        l1_spec = evidence.compute_spec_hash(self.root, ".ai/specs/T-L1.md")
+        l1_tree = evidence.compute_worktree_tree_hash(self.root)
+        evidence.record_gate_evidence(
+            self.root,
+            "T-L1",
+            spec_hash=l1_spec,
+            worktree_tree_hash=l1_tree,
+            domains=["python"],
+            changed_paths=["src/l1.py"],
+            items=[{"name": "unit", "status": "PASS", "required": True}],
+        )
+        task_ledger.transition_task(self.root, "T-L1", "READY_TO_COMMIT")
+        self._git("add", "--", "src/l1.py")
+        self._git("-c", "user.name=Test", "-c", "user.email=t@e.invalid", "-c", "commit.gpgsign=false", "commit", "-qm", "l1")
+        l1_sha = self._git("rev-parse", "HEAD").strip()
+        l1_done = task_ledger.complete_task(self.root, "T-L1", commit_sha=l1_sha)
+        self.assertEqual(l1_done["status"], "DONE")
+
+    def test_single_slice_lock_and_spec_template_enforcement(self):
+        self._setup_tasks([
+            {"id": "S-TPL", "title": "Template task", "riskLevel": "L1", "status": "TODO", "deps": [], "specPath": ".ai/specs/TEMPLATE.md"},
+            {"id": "S-MISS", "title": "Missing spec", "riskLevel": "L1", "status": "TODO", "deps": [], "specPath": ".ai/specs/NONEXISTENT.md"},
+            {"id": "S-UNFILLED", "title": "Copied template", "riskLevel": "L1", "status": "TODO", "deps": [], "specPath": ".ai/specs/S-UNFILLED.md"},
+            {"id": "S-A", "title": "Slice A", "riskLevel": "L1", "status": "TODO", "deps": [], "specPath": ".ai/specs/S-A.md"},
+            {"id": "S-B", "title": "Slice B", "riskLevel": "L1", "status": "TODO", "deps": [], "specPath": ".ai/specs/S-B.md"},
+        ])
+        (self.root / ".ai" / "specs" / "S-UNFILLED.md").write_text(
+            (TEMPLATE_ROOT / ".ai" / "specs" / "TEMPLATE.md").read_text(encoding="utf-8"),
+            encoding="utf-8",
+        )
+        missing_spec = self.root / ".ai" / "specs" / "NONEXISTENT.md"
+        if missing_spec.exists():
+            self._git("rm", "-qf", "--", ".ai/specs/NONEXISTENT.md")
+            self._git("-c", "user.name=Test", "-c", "user.email=t@e.invalid", "-c", "commit.gpgsign=false", "commit", "-qm", "remove nonexistent spec")
+
+        # TEMPLATE.md rejected unless allow_template=True; missing & unfilled specs rejected.
+        with self.assertRaises(ValueError):
+            task_ledger.claim_task(self.root, "S-TPL", owner="Builder")
+        with self.assertRaises(ValueError):
+            task_ledger.claim_task(self.root, "S-MISS", owner="Builder")
+        with self.assertRaises(ValueError):
+            task_ledger.claim_task(self.root, "S-UNFILLED", owner="Builder")
+
+        # Claiming S-A activates single-slice lock; S-B rejected without force=True.
+        a = task_ledger.claim_task(self.root, "S-A", owner="Builder")
+        self.assertEqual(a["status"], "CLAIMED")
+        with self.assertRaises(ValueError):
+            task_ledger.claim_task(self.root, "S-B", owner="Builder")
+
+        # --force overrides single-slice lock; --allow-template overrides template guard.
+        b = task_ledger.claim_task(self.root, "S-B", owner="Builder", force=True)
+        self.assertEqual(b["status"], "CLAIMED")
+        tpl = task_ledger.claim_task(self.root, "S-TPL", owner="Builder", force=True, allow_template=True)
+        self.assertEqual(tpl["status"], "CLAIMED")
+
+    def test_l3_approval_tree_hash_mismatch_and_meta_file_exemption(self):
+        self._setup_tasks([
+            {"id": "T-L3", "title": "L3 security", "riskLevel": "L3", "status": "TODO", "deps": [], "boundaries": ["src/"], "specPath": ".ai/specs/T-L3.md"},
+        ])
+        approval_dir = self.root / ".cache" / "external-approvals"
+        with patch.dict(os.environ, {"HARNESS_APPROVAL_DIR": str(approval_dir)}):
+            task_ledger.claim_task(self.root, "T-L3", owner="Builder")
+            task_ledger.transition_task(self.root, "T-L3", "IMPLEMENTING")
+            (self.root / "src").mkdir(exist_ok=True)
+            (self.root / "src" / "auth.py").write_text("TOKEN_TTL = 60\n", encoding="utf-8")
+            task_ledger.transition_task(self.root, "T-L3", "VERIFYING")
+
+            spec_hash = evidence.compute_spec_hash(self.root, ".ai/specs/T-L3.md")
+            t1_hash = evidence.compute_worktree_tree_hash(self.root)
+            evidence.record_gate_evidence(
+                self.root,
+                "T-L3",
+                spec_hash=spec_hash,
+                worktree_tree_hash=t1_hash,
+                domains=["python"],
+                changed_paths=["src/auth.py"],
+                items=[{"name": "unit", "status": "PASS", "required": True}],
+            )
+            evidence.record_eval_evidence(
+                self.root,
+                "T-L3",
+                spec_hash=spec_hash,
+                worktree_tree_hash=t1_hash,
+                scope="security-evals",
+                total_cases=3,
+                passed_cases=3,
+                failed_cases=0,
+                critical_failures=0,
+                items=[{"name": "guard", "status": "PASS", "required": True}],
+            )
+            task_ledger.transition_task(self.root, "T-L3", "REVIEWING")
+            evidence.record_review_evidence(
+                self.root,
+                "T-L3",
+                spec_hash=spec_hash,
+                worktree_tree_hash=t1_hash,
+                verdict="PASS",
+                findings=[],
+                checked_areas=["src/auth.py"],
+                unchecked_areas=[],
+            )
+
+            # L3 cannot bypass WAITING_HUMAN / approval to READY_TO_COMMIT.
+            with self.assertRaises(ValueError):
+                task_ledger.transition_task(self.root, "T-L3", "READY_TO_COMMIT")
+
+            task_ledger.transition_task(self.root, "T-L3", "WAITING_HUMAN")
+            with self.assertRaises(ValueError):
+                task_ledger.transition_task(self.root, "T-L3", "READY_TO_COMMIT")
+
+            # External approval with mismatched tree_hash fails; matching approval succeeds.
+            ext_path = approval_dir / "ai-harness-template" / "T-L3.json"
+            ext_path.parent.mkdir(parents=True, exist_ok=True)
+            ext_path.write_text(json.dumps({
+                "task_id": "T-L3",
+                "decision": "APPROVED",
+                "approver": "human-sec",
+                "scope": "L3:auth",
+                "approved_at": "2026-12-01T14:00:00Z",
+                "worktree_tree_hash": "0" * 64,
+                "spec_hash": spec_hash,
+            }), encoding="utf-8")
+            with self.assertRaises(ValueError):
+                task_ledger.transition_task(self.root, "T-L3", "READY_TO_COMMIT")
+
+            ext_path.write_text(json.dumps({
+                "task_id": "T-L3",
+                "decision": "APPROVED",
+                "approver": "human-sec",
+                "scope": "L3:auth",
+                "approved_at": "2026-12-01T14:00:00Z",
+                "worktree_tree_hash": t1_hash,
+                "spec_hash": spec_hash,
+            }), encoding="utf-8")
+            task_ledger.transition_task(self.root, "T-L3", "READY_TO_COMMIT")
+
+            # Mutating business code by 1 byte after READY_TO_COMMIT and committing creates a tree_hash mismatch -> complete fails!
+            (self.root / "src" / "auth.py").write_text("TOKEN_TTL = 61\n", encoding="utf-8")
+            self._git("add", "--", "src/auth.py")
+            self._git("-c", "user.name=Test", "-c", "user.email=t@e.invalid", "-c", "commit.gpgsign=false", "commit", "-qm", "tampered")
+            bad_sha = self._git("rev-parse", "HEAD").strip()
+            with self.assertRaises(ValueError):
+                task_ledger.complete_task(self.root, "T-L3", commit_sha=bad_sha)
+
+            # Restoring exact verified business content and committing passes even with dirty handoff/tasks.json.
+            (self.root / "src" / "auth.py").write_text("TOKEN_TTL = 60\n", encoding="utf-8")
+            self._git("add", "--", "src/auth.py")
+            self._git("-c", "user.name=Test", "-c", "user.email=t@e.invalid", "-c", "commit.gpgsign=false", "commit", "-qm", "restored")
+            good_sha = self._git("rev-parse", "HEAD").strip()
+
+            done = task_ledger.complete_task(self.root, "T-L3", commit_sha=good_sha)
+            self.assertEqual(done["status"], "DONE")
+            traced = evidence.trace_final_evidence(self.root, "T-L3")
+            self.assertEqual(set(traced["refs"].keys()), {"task", "gate", "eval", "review", "approval"})
+
+    def test_concurrent_claims_atomic_lock_and_contention(self):
+        self._setup_tasks([
+            {"id": "RACE-1", "title": "Race 1", "riskLevel": "L1", "status": "TODO", "deps": [], "specPath": ".ai/specs/RACE-1.md"},
+            {"id": "RACE-2", "title": "Race 2", "riskLevel": "L1", "status": "TODO", "deps": [], "specPath": ".ai/specs/RACE-2.md"},
+        ])
+
+        # 1. Multi-thread concurrent claim across two tasks (single-slice lock allows exactly 1 winner).
+        barrier = threading.Barrier(4)
+        outcomes: list[tuple[str, bool, str]] = []
+
+        def worker(idx: int, tid: str) -> None:
+            barrier.wait(timeout=5.0)
+            try:
+                res = task_ledger.claim_task(self.root, tid, owner=f"w-{idx}")
+                outcomes.append((tid, True, str(res["status"])))
+            except (OSError, ValueError) as exc:
+                outcomes.append((tid, False, str(exc)))
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            futs = [
+                pool.submit(worker, 0, "RACE-1"),
+                pool.submit(worker, 1, "RACE-1"),
+                pool.submit(worker, 2, "RACE-2"),
+                pool.submit(worker, 3, "RACE-2"),
+            ]
+            for f in futs:
+                f.result(timeout=15.0)
+
+        successes = [o for o in outcomes if o[1]]
+        self.assertEqual(len(successes), 1, f"Expected exactly 1 concurrent winner, got {outcomes}")
+        doc = task_ledger.load_tasks_doc(self.root)
+        claimed_rows = [t for t in doc["tasks"] if t.get("status") == "CLAIMED"]
+        self.assertEqual(len(claimed_rows), 1)
+        self.assertFalse((self.root / ".cache" / "telemetry" / "ledger.lock").exists())
+
+        # 2. Multi-process concurrent CLI claim on another clean task pair.
+        self._setup_tasks([
+            {"id": "PROC-1", "title": "Proc 1", "riskLevel": "L1", "status": "TODO", "deps": [], "specPath": ".ai/specs/PROC-1.md"},
+        ])
+        p1 = subprocess.Popen(
+            [sys.executable, str(HARNESS_DIR / "task_ledger.py"), "--root", str(self.root), "claim", "PROC-1", "--owner", "p1"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        p2 = subprocess.Popen(
+            [sys.executable, str(HARNESS_DIR / "task_ledger.py"), "--root", str(self.root), "claim", "PROC-1", "--owner", "p2"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        out1, err1 = p1.communicate(timeout=15)
+        out2, err2 = p2.communicate(timeout=15)
+        rcs = sorted([p1.returncode, p2.returncode])
+        self.assertEqual(rcs, [0, 1], f"Expected 1 success & 1 failure: {(p1.returncode, out1, err1)} vs {(p2.returncode, out2, err2)}")
+
+        # 3. Active lock timeout fails closed without corrupting tasks.json.
+        self._setup_tasks([
+            {"id": "LOCKED-1", "title": "Locked", "riskLevel": "L1", "status": "TODO", "deps": [], "specPath": ".ai/specs/LOCKED-1.md"},
+        ])
+        lock_file = self.root / ".cache" / "telemetry" / "ledger.lock"
+        with harness_common.acquire_lock(lock_file, timeout=1.0):
+            with self.assertRaises(TimeoutError):
+                task_ledger.claim_task(self.root, "LOCKED-1", owner="blocked", lock_timeout=0.1)
+        self.assertEqual(task_ledger.load_tasks_doc(self.root)["tasks"][0]["status"], "TODO")
+
+        # 4. Stale lock older than stale_seconds is recovered cleanly.
+        lock_file.parent.mkdir(parents=True, exist_ok=True)
+        lock_file.write_text("999999:0:0\n", encoding="utf-8")
+        old_ts = time.time() - 600.0
+        os.utime(lock_file, (old_ts, old_ts))
+        claimed_after_stale = task_ledger.claim_task(self.root, "LOCKED-1", owner="recovered", lock_timeout=1.0)
+        self.assertEqual(claimed_after_stale["status"], "CLAIMED")
+
+    def test_schema_migration_idempotent_complete_handoff_preservation_and_cli(self):
+        # 1. Legacy v1 tasks.json migrates smoothly to v2 without losing tasks or custom fields.
+        self._setup_tasks([
+            {"id": "MIG-DONE", "title": "Already done", "status": "DONE", "deps": [], "customTag": "keep-me"},
+            {"id": "MIG-WIP", "title": "Legacy wip", "status": "IN_PROGRESS", "deps": ["MIG-DONE"], "specPath": ".ai/specs/MIG-WIP.md", "owner": "old"},
+            {"id": "MIG-TODO", "title": "Next todo", "riskLevel": "L1", "status": "TODO", "deps": ["MIG-DONE"], "specPath": ".ai/specs/MIG-TODO.md"},
+        ], version=1)
+        migrated = task_ledger.load_tasks_doc(self.root)
+        self.assertEqual(migrated["version"], task_ledger.TASKS_SCHEMA_VERSION)
+        by_id = {t["id"]: t for t in migrated["tasks"]}
+        self.assertEqual(set(by_id.keys()), {"MIG-DONE", "MIG-WIP", "MIG-TODO"})
+        self.assertEqual(by_id["MIG-DONE"]["customTag"], "keep-me")
+        self.assertEqual(by_id["MIG-WIP"]["status"], "IMPLEMENTING")
+
+        # Unknown future schema version fails closed.
+        (self.root / ".ai" / "tasks.json").write_text('{"version": 99, "tasks": []}\n', encoding="utf-8")
+        with self.assertRaises(ValueError):
+            task_ledger.load_tasks_doc(self.root)
+
+        # 2. Prepare clean v2 ledger with handwritten handoff blocking notes.
+        self._setup_tasks([
+            {"id": "IDEM-01", "title": "Idempotent slice", "riskLevel": "L1", "status": "TODO", "deps": [], "specPath": ".ai/specs/IDEM-01.md"},
+            {"id": "REC-01", "title": "Recoverable slice", "riskLevel": "L1", "status": "TODO", "deps": ["IDEM-01"], "specPath": ".ai/specs/REC-01.md"},
+        ], version=2)
+        handoff_path = self.root / ".ai" / "handoff.md"
+        handoff_path.write_text(
+            "# 当前交接（热状态 · 上限 <= 40 行 / 2.5 KB）\n\n"
+            "> 由 `task_ledger.py` 自动维护。\n\n"
+            "- **进行中任务**：无\n"
+            "- **已解锁 TODO**：IDEM-01\n\n"
+            "## 已知未测项 / 当前阻塞\n"
+            "- **当前阻塞**：等待真机声卡压测设备接入\n"
+            "- 已知未测项：WebView2 真机渲染\n",
+            encoding="utf-8",
+        )
+
+        # Drive IDEM-01 to READY_TO_COMMIT and complete twice (full SHA + short SHA) -> single archive row.
+        task_ledger.claim_task(self.root, "IDEM-01", owner="Builder")
+        handoff_after_claim = handoff_path.read_text(encoding="utf-8")
+        self.assertIn("等待真机声卡压测设备接入", handoff_after_claim)
+        self.assertIn("已知未测项：WebView2 真机渲染", handoff_after_claim)
+        self.assertIn("IDEM-01 (CLAIMED)", handoff_after_claim)
+
+        task_ledger.transition_task(self.root, "IDEM-01", "IMPLEMENTING")
+        (self.root / "src").mkdir(exist_ok=True)
+        (self.root / "src" / "idem.py").write_text("OK = True\n", encoding="utf-8")
+        task_ledger.transition_task(self.root, "IDEM-01", "VERIFYING")
+        spec_hash = evidence.compute_spec_hash(self.root, ".ai/specs/IDEM-01.md")
+        t_hash = evidence.compute_worktree_tree_hash(self.root)
+        evidence.record_gate_evidence(
+            self.root,
+            "IDEM-01",
+            spec_hash=spec_hash,
+            worktree_tree_hash=t_hash,
+            domains=["python"],
+            changed_paths=["src/idem.py"],
+            items=[{"name": "unit", "status": "PASS", "required": True}],
+        )
+        task_ledger.transition_task(self.root, "IDEM-01", "READY_TO_COMMIT")
+        self._git("add", "--", "src/idem.py")
+        self._git("-c", "user.name=Test", "-c", "user.email=t@e.invalid", "-c", "commit.gpgsign=false", "commit", "-qm", "idem")
+        full_sha = self._git("rev-parse", "HEAD").strip()
+
+        # Pre-seed a crashed partial archive line before complete to test atomic dedup recovery.
+        arch_path = self.root / ".ai" / "archive" / "tasks-done.jsonl"
+        arch_path.parent.mkdir(parents=True, exist_ok=True)
+        arch_path.write_text(json.dumps({"id": "IDEM-01", "status": "DONE", "commit": full_sha}) + "\n", encoding="utf-8")
+
+        task_ledger.complete_task(self.root, "IDEM-01", commit_sha=full_sha)
+        task_ledger.complete_task(self.root, "IDEM-01", commit_sha=full_sha[:10])
+        arch_lines = [l for l in arch_path.read_text(encoding="utf-8").splitlines() if l.strip()]
+        self.assertEqual(len(arch_lines), 1, f"Expected deduplicated single archive record, got {arch_lines}")
+        self.assertEqual(json.loads(arch_lines[0])["commit"], full_sha)
+
+        # Completing an already archived task with a DIFFERENT commit fails.
+        base_sha = self._git("rev-parse", "HEAD~1").strip()
+        with self.assertRaises(ValueError):
+            task_ledger.complete_task(self.root, "IDEM-01", commit_sha=base_sha)
+
+        # Handoff preserved manual lines through complete, and hotDocCaps rejects bloated handoff.
+        handoff_after_done = handoff_path.read_text(encoding="utf-8")
+        self.assertIn("等待真机声卡压测设备接入", handoff_after_done)
+        self.assertIn("REC-01", handoff_after_done)
+
+        handoff_path.write_text("# Bloat\n" + ("- line\n" * 45), encoding="utf-8")
+        with self.assertRaises(ValueError):
+            task_ledger.claim_task(self.root, "REC-01", owner="Builder")
+        # Tasks doc must remain untouched when hotDocCaps fails!
+        self.assertEqual(task_ledger.load_tasks_doc(self.root)["tasks"][0]["status"], "TODO")
+
+        # Restore compact handoff and test CLI status / transition / recover.
+        handoff_path.write_text("# Handoff\n- **当前阻塞**：无\n", encoding="utf-8")
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(task_ledger.main(["--root", str(self.root), "claim", "REC-01", "--owner", "Builder"]), 0)
+            self.assertEqual(task_ledger.main(["--root", str(self.root), "transition", "REC-01", "IMPLEMENTING"]), 0)
+            self.assertEqual(task_ledger.main(["--root", str(self.root), "transition", "REC-01", "BLOCKED", "--reason", "breaker"]), 0)
+
+        out_status = io.StringIO()
+        with contextlib.redirect_stdout(out_status):
+            self.assertEqual(task_ledger.main(["--root", str(self.root), "status", "REC-01", "--json"]), 0)
+        st_json = json.loads(out_status.getvalue())
+        self.assertEqual(st_json["status"], "BLOCKED")
+
+        # CLI recover BLOCKED -> IMPLEMENTING succeeds; cannot recover directly to DONE/READY_TO_COMMIT.
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(task_ledger.main(["--root", str(self.root), "recover", "REC-01", "--reason", "unblocked"]), 0)
+        self.assertEqual(task_ledger.get_task_status(self.root, "REC-01")["status"], "IMPLEMENTING")
+
+        # Transition NEEDS_REBASE -> recover updates baseCommit after an upstream commit.
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(task_ledger.main(["--root", str(self.root), "transition", "REC-01", "NEEDS_REBASE"]), 0)
+        new_head = self._write_biz_and_commit("docs/upstream.md", "# Upstream\n", "upstream")
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(task_ledger.main(["--root", str(self.root), "recover", "REC-01"]), 0)
+        rec_info = task_ledger.get_task_status(self.root, "REC-01")
+        self.assertEqual(rec_info["status"], "IMPLEMENTING")
+        self.assertEqual(rec_info["baseCommit"], new_head)
+
+        # Recover --to TODO releases single-slice lock; archived task status works, recovering DONE fails.
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(task_ledger.main(["--root", str(self.root), "recover", "REC-01", "--to", "TODO"]), 0)
+        self.assertEqual(task_ledger.get_task_status(self.root, "REC-01")["status"], "TODO")
+        self.assertIsNone(telemetry.read_active_task(self.root))
+        self.assertEqual(task_ledger.get_task_status(self.root, "IDEM-01")["status"], "DONE")
+        with self.assertRaises(ValueError):
+            task_ledger.recover_task(self.root, "IDEM-01")
 
 
 if __name__ == "__main__":

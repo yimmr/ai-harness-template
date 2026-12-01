@@ -1,6 +1,7 @@
 """Shared stdlib helpers for the AI harness modules."""
 from __future__ import annotations
 
+import contextlib
 import itertools
 import json
 import os
@@ -8,7 +9,9 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
+from collections.abc import Iterator
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Sequence
@@ -52,9 +55,85 @@ def load_config(root: Path) -> dict[str, Any]:
 def atomic_write_text(path: Path, text: str) -> None:
     """Write UTF-8 text atomically within the target directory."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f"{path.name}.tmp.{os.getpid()}")
-    tmp.write_text(text, encoding="utf-8")
-    tmp.replace(path)
+    tmp = path.with_name(f"{path.name}.tmp.{os.getpid()}.{threading.get_ident()}.{next(_LOG_SEQ)}")
+    try:
+        tmp.write_text(text, encoding="utf-8")
+        for attempt in range(5):
+            try:
+                tmp.replace(path)
+                return
+            except PermissionError:
+                if attempt == 4:
+                    raise
+                time.sleep(0.005 * (attempt + 1))
+    finally:
+        if tmp.exists():
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+
+
+@contextlib.contextmanager
+def acquire_lock(
+    lock_path: Path,
+    *,
+    timeout: float = 10.0,
+    poll_interval: float = 0.02,
+    stale_seconds: float = 300.0,
+) -> Iterator[Path]:
+    """Acquire an exclusive atomic file lock using O_CREAT | O_EXCL with stale recovery."""
+    if timeout < 0:
+        raise ValueError("timeout must be >= 0")
+    if poll_interval <= 0:
+        raise ValueError("poll_interval must be > 0")
+
+    lock_file = Path(lock_path)
+    lock_file.parent.mkdir(parents=True, exist_ok=True)
+    token = f"{os.getpid()}:{threading.get_ident()}:{next(_LOG_SEQ)}:{time.monotonic_ns()}"
+    deadline = time.monotonic() + timeout
+
+    while True:
+        try:
+            fd = os.open(str(lock_file), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            try:
+                os.write(fd, (token + "\n").encode("ascii"))
+            finally:
+                os.close(fd)
+            break
+        except FileExistsError:
+            if stale_seconds > 0:
+                try:
+                    st = lock_file.stat()
+                    if (time.time() - st.st_mtime) > stale_seconds:
+                        stale_tmp = lock_file.with_name(
+                            f"{lock_file.name}.stale.{os.getpid()}.{threading.get_ident()}.{next(_LOG_SEQ)}"
+                        )
+                        try:
+                            os.rename(lock_file, stale_tmp)
+                            stale_tmp.unlink(missing_ok=True)
+                            continue
+                        except OSError:
+                            pass
+                except OSError:
+                    pass
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError(f"Timed out waiting for atomic lock: {lock_file}")
+            time.sleep(min(poll_interval, remaining))
+
+    try:
+        yield lock_file
+    finally:
+        try:
+            current = lock_file.read_text(encoding="ascii", errors="ignore").strip()
+        except OSError:
+            current = ""
+        if not current or current == token:
+            try:
+                lock_file.unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 def run_git(root: Path, *args: str) -> str:
